@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Any
 
 import tvm
+from tvm_ffi import register_global_func
 from tvm import relax
 from tvm.relax.dpl.pattern import is_op, wildcard
 from tvm.relax.transform import FuseOpsByPattern
@@ -152,7 +153,12 @@ def _description_template(mod) -> dict[str, Any]:
 def partition_for_transformer_npu(mod, **_kwargs):
     """Partition static matmul calls and annotate them for this backend."""
 
-    template = _description_template(mod)
+    try:
+        template = _description_template(mod)
+    except TypeError as error:
+        if str(error) == "no static relax.matmul was selected for Transformer NPU":
+            return mod
+        raise
     pattern = (
         f"{_CODEGEN}.matmul",
         is_op("relax.matmul")(wildcard(), wildcard()),
@@ -224,7 +230,7 @@ def _default_callback():
     return tvm_relax_backend.make_artifact_callback(embed_artifacts=True)
 
 
-@tvm.register_func("relax.ext.transformer_npu", override=True)
+@register_global_func("relax.ext.transformer_npu", override=True)
 def _compile(functions, options, constant_names):
     del constant_names
     import sys
