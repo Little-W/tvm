@@ -198,6 +198,9 @@ def _wrapper_source(
     signature = ", ".join(f"DLTensor *{name}" for name in arguments)
     input_array = ", ".join(input_names[:runtime_input_count]) or "0"
     output_array = ", ".join(output_names) or "0"
+    ignored_inputs = "\n".join(
+        f"    (void){name};" for name in input_names[runtime_input_count:]
+    )
     return f"""
 #include <dlpack/dlpack.h>
 #include <stdint.h>
@@ -208,13 +211,21 @@ extern "C" int32_t {entry_symbol}(
     DLTensor *const *outputs, int32_t num_outputs);
 
 static int transformer_npu_invoke({signature}) {{
+{ignored_inputs}
     DLTensor *inputs[] = {{{input_array}}};
     DLTensor *outputs[] = {{{output_array}}};
     return {entry_symbol}(
         inputs, {runtime_input_count}, outputs, {output_count});
 }}
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#endif
 TVM_FFI_DLL_EXPORT_TYPED_FUNC({symbol}, transformer_npu_invoke);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 """
 
 
