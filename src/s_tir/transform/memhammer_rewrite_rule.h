@@ -21,9 +21,9 @@
 
 #include <tvm/arith/iter_affine_map.h>
 #include <tvm/ffi/function.h>
+#include <tvm/ir/prim/expr.h>
 #include <tvm/s_tir/transform.h>
 #include <tvm/target/target.h>
-#include <tvm/tirx/expr.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 
@@ -33,12 +33,13 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 
 /*! \brief The set containing all possible constraints of a data copy */
 struct ConstraintSet {
   /*! \brief The extents of the thread binding loops */
-  ffi::Map<ffi::String, Integer> thread_extent;
+  ffi::Map<ffi::String, int64_t> thread_extent;
   /*! \brief The outer loops surrounding the data copy */
   ffi::Array<For> outer_loops;
   /*! \brief The read region of the data copy */
@@ -52,7 +53,7 @@ struct ConstraintSet {
   /*! \brief The vectorization length in bytes */
   int vector_bytes = 1;
 
-  explicit ConstraintSet(ffi::Map<ffi::String, Integer> thread_extent,  //
+  explicit ConstraintSet(ffi::Map<ffi::String, int64_t> thread_extent,  //
                          ffi::Array<For> outer_loops,                   //
                          BufferRegion read_region,                      //
                          BufferRegion write_region,                     //
@@ -64,10 +65,10 @@ struct ConstraintSet {
         write_region(write_region),
         data_bits(data_bits) {
     if (auto add_local_stage = ann.Get("local_stage")) {
-      this->add_local_stage = Downcast<Integer>(add_local_stage.value())->value;
+      this->add_local_stage = add_local_stage.value().cast<IntImm>()->value;
     }
     if (auto vector_bytes = ann.Get("vector_bytes")) {
-      this->vector_bytes = Downcast<Integer>(vector_bytes.value())->value;
+      this->vector_bytes = vector_bytes.value().cast<IntImm>()->value;
     }
   }
 };
@@ -75,9 +76,9 @@ struct ConstraintSet {
 /*! \brief The set containing all possible outputs of a rewrite rule */
 struct OutputSet {
   /*! \brief New buffers allocated after rewrite */
-  ffi::Array<Buffer> alloc_buffer;
+  ffi::Array<BufferVar> alloc_buffer;
   /*! \brief The minimal padding size of a buffer in base 2 logarithm */
-  ffi::Map<Buffer, Integer> padding_min;
+  ffi::Map<BufferVar, int64_t> padding_min;
 };
 
 /*!
@@ -114,14 +115,14 @@ class RewriteRule {
   }
 };
 
-inline bool IsCopyBetweenScope(const Buffer& src_buffer, const Buffer& tgt_buffer,
+inline bool IsCopyBetweenScope(const BufferVar& src_buffer, const BufferVar& tgt_buffer,
                                runtime::StorageRank src_rank, runtime::StorageRank tgt_rank) {
   runtime::StorageScope src_scope = runtime::StorageScope::Create(src_buffer.scope());
   runtime::StorageScope tgt_scope = runtime::StorageScope::Create(tgt_buffer.scope());
   return src_scope.rank == src_rank && tgt_scope.rank == tgt_rank;
 }
 
-inline bool IsScope(const Buffer& src_buffer, runtime::StorageRank src_rank) {
+inline bool IsScope(const BufferVar& src_buffer, runtime::StorageRank src_rank) {
   runtime::StorageScope src_scope = runtime::StorageScope::Create(src_buffer.scope());
   return src_scope.rank == src_rank;
 }
@@ -134,8 +135,8 @@ class CoalescedAccess : public RewriteRule {
   CoalescedAccess() = default;
   Stmt Rewrite(const Stmt& stmt, const ConstraintSet& constraints, OutputSet* output) const final;
   bool CanApply(const Stmt& stmt, const ConstraintSet& constraints) const final {
-    Buffer src_buffer = constraints.read_region->buffer;
-    Buffer tgt_buffer = constraints.write_region->buffer;
+    BufferVar src_buffer = constraints.read_region->buffer;
+    BufferVar tgt_buffer = constraints.write_region->buffer;
     return IsCopyBetweenScope(src_buffer, tgt_buffer, runtime::StorageRank::kGlobal,
                               runtime::StorageRank::kShared) ||
            IsCopyBetweenScope(src_buffer, tgt_buffer, runtime::StorageRank::kShared,
@@ -151,8 +152,8 @@ class InverseMapping : public RewriteRule {
   InverseMapping() = default;
   Stmt Rewrite(const Stmt& stmt, const ConstraintSet& constraints, OutputSet* output) const final;
   bool CanApply(const Stmt& stmt, const ConstraintSet& constraints) const final {
-    Buffer src_buffer = constraints.read_region->buffer;
-    Buffer tgt_buffer = constraints.write_region->buffer;
+    BufferVar src_buffer = constraints.read_region->buffer;
+    BufferVar tgt_buffer = constraints.write_region->buffer;
     return IsCopyBetweenScope(src_buffer, tgt_buffer, runtime::StorageRank::kShared,
                               runtime::StorageRank::kGlobal);
   }
@@ -166,8 +167,8 @@ class CreateLocalStage : public RewriteRule {
   CreateLocalStage() = default;
   Stmt Rewrite(const Stmt& stmt, const ConstraintSet& constraints, OutputSet* output) const final;
   bool CanApply(const Stmt& stmt, const ConstraintSet& constraints) const final {
-    Buffer src_buffer = constraints.read_region->buffer;
-    Buffer tgt_buffer = constraints.write_region->buffer;
+    BufferVar src_buffer = constraints.read_region->buffer;
+    BufferVar tgt_buffer = constraints.write_region->buffer;
     return IsCopyBetweenScope(src_buffer, tgt_buffer, runtime::StorageRank::kGlobal,
                               runtime::StorageRank::kShared) &&
            is_one(constraints.add_local_stage);
@@ -183,8 +184,8 @@ class WmmaToGlobal : public RewriteRule {
   WmmaToGlobal() = default;
   Stmt Rewrite(const Stmt& stmt, const ConstraintSet& constraints, OutputSet* output) const final;
   bool CanApply(const Stmt& stmt, const ConstraintSet& constraints) const final {
-    Buffer src_buffer = constraints.read_region->buffer;
-    Buffer tgt_buffer = constraints.write_region->buffer;
+    BufferVar src_buffer = constraints.read_region->buffer;
+    BufferVar tgt_buffer = constraints.write_region->buffer;
     return IsCopyBetweenScope(src_buffer, tgt_buffer, runtime::StorageRank::kWMMAAccumulator,
                               runtime::StorageRank::kGlobal);
   }
@@ -199,8 +200,8 @@ class MmaToGlobal : public RewriteRule {
   MmaToGlobal() = default;
   Stmt Rewrite(const Stmt& stmt, const ConstraintSet& constraints, OutputSet* output) const final;
   bool CanApply(const Stmt& stmt, const ConstraintSet& constraints) const final {
-    Buffer src_buffer = constraints.read_region->buffer;
-    Buffer tgt_buffer = constraints.write_region->buffer;
+    BufferVar src_buffer = constraints.read_region->buffer;
+    BufferVar tgt_buffer = constraints.write_region->buffer;
     return IsCopyBetweenScope(src_buffer, tgt_buffer, runtime::StorageRank::kMMAMatrixC,
                               runtime::StorageRank::kGlobal);
   }
@@ -214,8 +215,8 @@ class SharedToWmma : public RewriteRule {
   SharedToWmma() = default;
   Stmt Rewrite(const Stmt& stmt, const ConstraintSet& constraints, OutputSet* output) const final;
   bool CanApply(const Stmt& stmt, const ConstraintSet& constraints) const final {
-    Buffer src_buffer = constraints.read_region->buffer;
-    Buffer tgt_buffer = constraints.write_region->buffer;
+    BufferVar src_buffer = constraints.read_region->buffer;
+    BufferVar tgt_buffer = constraints.write_region->buffer;
     return IsCopyBetweenScope(src_buffer, tgt_buffer, runtime::StorageRank::kShared,
                               runtime::StorageRank::kWMMAMatrixA) ||
            IsCopyBetweenScope(src_buffer, tgt_buffer, runtime::StorageRank::kShared,
@@ -231,8 +232,8 @@ class WmmaToShared : public RewriteRule {
   WmmaToShared() = default;
   Stmt Rewrite(const Stmt& stmt, const ConstraintSet& constraints, OutputSet* output) const final;
   bool CanApply(const Stmt& stmt, const ConstraintSet& constraints) const final {
-    Buffer src_buffer = constraints.read_region->buffer;
-    Buffer tgt_buffer = constraints.write_region->buffer;
+    BufferVar src_buffer = constraints.read_region->buffer;
+    BufferVar tgt_buffer = constraints.write_region->buffer;
     return IsCopyBetweenScope(src_buffer, tgt_buffer, runtime::StorageRank::kWMMAAccumulator,
                               runtime::StorageRank::kShared);
   }
@@ -251,7 +252,8 @@ class WmmaToShared : public RewriteRule {
  */
 std::pair<Stmt, SeqStmt> InsertCacheStage(Stmt stmt, bool is_write_cache, ffi::String storage_scope,
                                           ffi::Optional<For> compute_location,
-                                          const ffi::Array<For>& outer_loops, Buffer* alloc_buffer);
+                                          const ffi::Array<For>& outer_loops,
+                                          BufferVar* alloc_buffer);
 
 }  // namespace s_tir
 }  // namespace tvm

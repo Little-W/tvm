@@ -108,7 +108,7 @@ def seq_scope():
                     T.evaluate(j)
             result = ib.get()
     """
-    return T.attr(tirx.const(0, "int32"), "pragma_scope", tirx.StringImm("seq"))
+    return T.attr(0, "pragma_scope", tirx.StringImm("seq"))
 
 
 def _unravel_index(index, shape):
@@ -116,14 +116,14 @@ def _unravel_index(index, shape):
 
     Parameters
     ----------
-    index : PrimExpr
+    index : Expr
         The flat index.
     shape : Tuple
         The shape of the buffer.
 
     Returns
     -------
-    List[PrimExpr]
+    List[Expr]
         The multi-dimensional indices.
     """
     indices = []
@@ -212,7 +212,7 @@ def buffer_proxy(buf: Buffer) -> _BufferProxy:
     --------
     .. code-block:: python
 
-        from tvm.script.ir_builder.tirx.utils import buffer_proxy
+        from tvm.tirx.script.builder.utils import buffer_proxy
 
         buf = tvm.tirx.decl_buffer([2, 3], "float32")
         ptr = buffer_proxy(buf)

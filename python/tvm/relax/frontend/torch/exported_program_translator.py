@@ -25,8 +25,13 @@ from collections import ChainMap, OrderedDict
 from collections.abc import Callable
 from functools import partial
 
-import torch
-from torch import fx
+try:
+    import torch
+    from torch import fx
+except ImportError as err:
+    raise ImportError(
+        "torch is required by the PyTorch frontend. Install it with: pip install torch"
+    ) from err
 
 import tvm
 from tvm import relax
@@ -79,27 +84,27 @@ class ExportedProgramImporter(BaseFXGraphImporter):
     def _log2(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
         return self.block_builder.emit(
-            relax.op.divide(relax.op.log(x), relax.const(0.6931471805599453, x.struct_info.dtype))
+            relax.op.divide(relax.op.log(x), relax.const(0.6931471805599453, x.ty.dtype.dtype))
         )
 
     def _log10(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
         return self.block_builder.emit(
-            relax.op.divide(relax.op.log(x), relax.const(2.302585092994046, x.struct_info.dtype))
+            relax.op.divide(relax.op.log(x), relax.const(2.302585092994046, x.ty.dtype.dtype))
         )
 
     def _log1p(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
-        one = relax.const(1, x.struct_info.dtype)
+        one = relax.const(1, x.ty.dtype.dtype)
         return self.block_builder.emit(relax.op.log(relax.op.add(x, one)))
 
     def _reciprocal(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
-        return self.block_builder.emit(relax.op.divide(relax.const(1.0, x.struct_info.dtype), x))
+        return self.block_builder.emit(relax.op.divide(relax.const(1.0, x.ty.dtype.dtype), x))
 
     def _sqrt(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
-        dtype = x.struct_info.dtype
+        dtype = x.ty.dtype.dtype
 
         # Check if input is integer type and convert to float32 if needed
         if dtype in ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"):
@@ -109,7 +114,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
 
     def _rsqrt(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
-        dtype = x.struct_info.dtype
+        dtype = x.ty.dtype.dtype
 
         # Check if input is integer type and convert to float32 if needed
         if dtype in ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"):
@@ -129,7 +134,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
 
         x = self.env[node.args[0]]
         channel = int(self.shape_of(x)[1])
-        dtype = x.struct_info.dtype
+        dtype = x.ty.dtype.dtype
         scale = node.args[1] is not None
         center = node.args[2] is not None
         weight = self.env.get(node.args[1], relax.const(np.ones(channel), dtype=dtype))
@@ -187,7 +192,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
 
         x = self.env[node.args[0]]
         channel = int(self.shape_of(x)[1])
-        dtype = x.struct_info.dtype
+        dtype = x.ty.dtype.dtype
 
         output = self.block_builder.emit(bn_tuple[0])
         new_running_mean = self.block_builder.emit(bn_tuple[1])
@@ -205,7 +210,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
 
         x = self.env[node.args[0]]
         channel = int(self.shape_of(x)[1])
-        dtype = x.struct_info.dtype
+        dtype = x.ty.dtype.dtype
         weight = self.env.get(node.args[1], relax.const(np.ones(channel), dtype=dtype))
         bias = self.env.get(node.args[2], relax.const(np.zeros(channel), dtype=dtype))
         eps = node.args[5] if len(node.args) > 5 else node.kwargs.get("eps", 1e-05)
@@ -503,7 +508,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         # o_t = sigmoid(W_io * x_t + b_io + W_ho * h_{t-1} + b_ho)
         # c_t = f_t * c_{t-1} + i_t * g_t
         # h_t = o_t * tanh(c_t)
-        dtype = input_tensor.struct_info.dtype
+        dtype = input_tensor.ty.dtype.dtype
         params_per_direction = 4 if has_biases else 2
 
         # Extract or create forward direction weights
@@ -802,7 +807,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             # Fallback to a default hidden size
             hidden_size = 16
 
-        dtype = input_tensor.struct_info.dtype
+        dtype = input_tensor.ty.dtype.dtype
 
         # Extract forward direction weights
         if params and len(params) >= params_per_direction:
@@ -913,6 +918,200 @@ class ExportedProgramImporter(BaseFXGraphImporter):
 
         return output
 
+    def _rnn_tanh_cell_unroll(
+        self,
+        input_reshaped,
+        weight_ih,
+        weight_hh,
+        bias_ih,
+        bias_hh,
+        h_prev,
+        seq_len,
+        reverse=False,
+    ):
+        """Unroll vanilla tanh-RNN cells for a single direction."""
+        # Transpose weights for matmul: (hidden_size, in) -> (in, hidden_size)
+        weight_ih_t = self.block_builder.emit(relax.op.permute_dims(weight_ih, axes=[1, 0]))
+        weight_hh_t = self.block_builder.emit(relax.op.permute_dims(weight_hh, axes=[1, 0]))
+
+        bias = None
+        if bias_ih is not None and bias_hh is not None:
+            bias = self.block_builder.emit(relax.op.add(bias_ih, bias_hh))
+
+        outputs = []
+        time_steps = range(seq_len - 1, -1, -1) if reverse else range(seq_len)
+
+        for t in time_steps:
+            # Input at time t: (batch_size, input_size)
+            x_t = self.block_builder.emit(
+                relax.op.take(input_reshaped, relax.const(t, "int64"), axis=0, mode="clip")
+            )
+
+            # h_t = tanh(W_ih @ x_t + W_hh @ h_{t-1} + (b_ih + b_hh))
+            ih = self.block_builder.emit(relax.op.linear_algebra.matmul(x_t, weight_ih_t))
+            hh = self.block_builder.emit(relax.op.linear_algebra.matmul(h_prev, weight_hh_t))
+            ih_hh = self.block_builder.emit(relax.op.add(ih, hh))
+            if bias is not None:
+                ih_hh = self.block_builder.emit(relax.op.add(ih_hh, bias))
+            h_t = self.block_builder.emit(relax.op.tanh(ih_hh))
+
+            outputs.append(h_t)
+            h_prev = h_t
+
+        if reverse:
+            outputs = outputs[::-1]
+
+        output = self.block_builder.emit(relax.op.stack(outputs, axis=0))
+        # 'h_prev' is the hidden state after the final processed time step (this direction' s h_n)
+        # independent of the output-sequence ordering above.
+        return output, h_prev
+
+    def _rnn_tanh(self, node: fx.Node) -> relax.Var:
+        args = self.retrieve_args(node)
+        input_tensor = args[0]
+        hx = args[1] if len(args) > 1 else None
+        params = args[2] if len(args) > 2 else None
+        has_biases = args[3] if len(args) > 3 else True
+        num_layers = args[4] if len(args) > 4 else 1
+        _dropout = args[5] if len(args) > 5 else 0.0  # Not used in inference
+        _train = args[6] if len(args) > 6 else False  # Not used in inference
+        bidirectional = args[7] if len(args) > 7 else False
+        batch_first = args[8] if len(args) > 8 else False
+
+        if num_layers > 1:
+            raise NotImplementedError("Multi-layer RNN is not yet supported")
+
+        def _node_meta(fx_node):
+            meta = fx_node.meta
+            return meta["val"] if "val" in meta else meta["tensor_meta"]
+
+        input_meta = _node_meta(node.args[0])
+        input_shape = list(input_meta.shape)
+        if batch_first:
+            batch_size, seq_len, input_size = input_shape
+        else:
+            seq_len, batch_size, input_size = input_shape
+
+        if not isinstance(seq_len, int):
+            raise NotImplementedError("Dynamic sequence length is not supported for rnn_tanh")
+
+        # params per direction: weight_ih, weight_hh, [bias_ih, bias_hh]
+        params_per_direction = 4 if has_biases else 2
+
+        # A vanilla RNN has a single gate, so weight_ih has shape (hidden_size, input_size)
+        if params and len(params) >= 2:
+            hidden_size = int(_node_meta(node.args[2][0]).shape[0])
+        else:
+            hidden_size = 16
+
+        dtype = self._convert_data_type(input_meta.dtype)
+
+        # Forward direction weights
+        if params and len(params) >= params_per_direction:
+            weight_ih_fwd = params[0]
+            weight_hh_fwd = params[1]
+            bias_ih_fwd = params[2] if has_biases else None
+            bias_hh_fwd = params[3] if has_biases else None
+        else:
+            weight_ih_fwd = self.block_builder.emit(
+                relax.op.zeros(relax.ShapeExpr((hidden_size, input_size)), dtype)
+            )
+            weight_hh_fwd = self.block_builder.emit(
+                relax.op.zeros(relax.ShapeExpr((hidden_size, hidden_size)), dtype)
+            )
+            bias_ih_fwd = None
+            bias_hh_fwd = None
+
+        # Backward direction weights if bidirectional
+        if bidirectional:
+            if params and len(params) >= params_per_direction * 2:
+                weight_ih_bwd = params[params_per_direction]
+                weight_hh_bwd = params[params_per_direction + 1]
+                bias_ih_bwd = params[params_per_direction + 2] if has_biases else None
+                bias_hh_bwd = params[params_per_direction + 3] if has_biases else None
+            else:
+                weight_ih_bwd = self.block_builder.emit(
+                    relax.op.zeros(relax.ShapeExpr((hidden_size, input_size)), dtype)
+                )
+                weight_hh_bwd = self.block_builder.emit(
+                    relax.op.zeros(relax.ShapeExpr((hidden_size, hidden_size)), dtype)
+                )
+                bias_ih_bwd = None
+                bias_hh_bwd = None
+        else:
+            weight_ih_bwd = None
+            weight_hh_bwd = None
+            bias_ih_bwd = None
+            bias_hh_bwd = None
+
+        # Initial hidden states
+        if hx is not None:
+            h_prev_fwd = self.block_builder.emit(
+                relax.op.take(hx, relax.const(0, "int64"), axis=0, mode="clip")
+            )
+            h_prev_bwd = (
+                self.block_builder.emit(
+                    relax.op.take(hx, relax.const(1, "int64"), axis=0, mode="clip")
+                )
+                if bidirectional
+                else None
+            )
+        else:
+            h_prev_fwd = self.block_builder.emit(
+                relax.op.zeros(relax.ShapeExpr((batch_size, hidden_size)), dtype)
+            )
+            h_prev_bwd = (
+                self.block_builder.emit(
+                    relax.op.zeros(relax.ShapeExpr((batch_size, hidden_size)), dtype)
+                )
+                if bidirectional
+                else None
+            )
+
+        # Reshape input to (seq_len, batch_size, input_size)
+        input_reshaped = (
+            self.block_builder.emit(relax.op.permute_dims(input_tensor, axes=[1, 0, 2]))
+            if batch_first
+            else input_tensor
+        )
+
+        # Process forward direction
+        output_fwd, h_n_fwd = self._rnn_tanh_cell_unroll(
+            input_reshaped,
+            weight_ih_fwd,
+            weight_hh_fwd,
+            bias_ih_fwd,
+            bias_hh_fwd,
+            h_prev_fwd,
+            seq_len,
+            reverse=False,
+        )
+
+        # Process backward direction if bidirectional
+        if bidirectional:
+            output_bwd, h_n_bwd = self._rnn_tanh_cell_unroll(
+                input_reshaped,
+                weight_ih_bwd,
+                weight_hh_bwd,
+                bias_ih_bwd,
+                bias_hh_bwd,
+                h_prev_bwd,
+                seq_len,
+                reverse=True,
+            )
+            # Concatenate forward and backward outputs along the feature dimension
+            output = self.block_builder.emit(relax.op.concat([output_fwd, output_bwd], axis=2))
+            h_n = self.block_builder.emit(relax.op.stack([h_n_fwd, h_n_bwd], axis=0))
+        else:
+            output = output_fwd
+            h_n = self.block_builder.emit(relax.op.expand_dims(h_n_fwd, axis=0))
+
+        # Reshape the output back to batch_first if needed (h_n is layout-independent).
+        if batch_first:
+            output = self.block_builder.emit(relax.op.permute_dims(output, axes=[1, 0, 2]))
+
+        return self.block_builder.emit(relax.Tuple([output, h_n]))
+
     ########## Manipulation ##########
 
     def _narrow(self, node: fx.Node) -> relax.Var:
@@ -968,10 +1167,10 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         # tensor's own dimension size (common with dynamic shapes).
         if isinstance(start, int) and start == 0 and isinstance(step, int) and step == 1:
             in_shape = self.shape_of(x)
-            if in_shape is not None and isinstance(end_val, tvm.tirx.PrimExpr):
+            if in_shape is not None and tvm.ir.is_prim_expr(end_val):
                 actual_dim = dim if dim >= 0 else len(in_shape) + dim
                 dim_expr = in_shape[actual_dim]
-                if isinstance(dim_expr, tvm.tirx.PrimExpr):
+                if tvm.ir.is_prim_expr(dim_expr):
                     if tvm.tirx.analysis.expr_deep_equal(end_val, dim_expr):
                         return x
 
@@ -1006,8 +1205,8 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         off_value = node.args[3] if len(node.args) > 3 else node.kwargs.get("off_value", 0)
         axis = node.args[4] if len(node.args) > 4 else node.kwargs.get("axis", -1)
 
-        on_value = relax.PrimValue(on_value)
-        off_value = relax.PrimValue(off_value)
+        on_value = relax.prim_value(on_value)
+        off_value = relax.prim_value(off_value)
 
         return self.block_builder.emit(relax.op.one_hot(x, on_value, off_value, num_classes, axis))
 
@@ -1040,9 +1239,11 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         import numpy as np
 
         x = self.env[node.args[0]]
-        x_sinfo = x.struct_info
-        shape = [int(s) for s in x_sinfo.shape]
-        dtype = self._convert_data_type(node.kwargs.get("dtype", None) or x_sinfo.dtype, self.env)
+        x_ty = x.ty
+        shape = [int(s) for s in x_ty.shape]
+        dtype = self._convert_data_type(
+            node.kwargs.get("dtype", None) or x_ty.dtype.dtype, self.env
+        )
         data = np.random.randn(*shape).astype(dtype)
         return self.block_builder.emit(relax.const(data, dtype))
 
@@ -1083,13 +1284,13 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         )
 
         if alpha != 1.0:
-            alpha_const = relax.const(alpha, matmul_result.struct_info.dtype)
+            alpha_const = relax.const(alpha, matmul_result.ty.dtype)
             matmul_result = self.block_builder.emit(relax.op.multiply(matmul_result, alpha_const))
 
         # Compute beta * input + alpha * matmul_result
         if beta != 0.0:
             if beta != 1.0:
-                beta_const = relax.const(beta, input_tensor.struct_info.dtype)
+                beta_const = relax.const(beta, input_tensor.ty.dtype)
                 input_scaled = self.block_builder.emit(relax.op.multiply(input_tensor, beta_const))
             else:
                 input_scaled = input_tensor
@@ -1140,9 +1341,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         target_w = size[3]
 
         # Relax affine_grid outputs [N, 2, H, W]
-        grid = self.block_builder.emit(
-            relax.op.image.affine_grid(theta, (target_h, target_w))
-        )
+        grid = self.block_builder.emit(relax.op.image.affine_grid(theta, (target_h, target_w)))
         # Permute to PyTorch convention [N, H, W, 2]
         return self.block_builder.emit(relax.op.permute_dims(grid, axes=[0, 2, 3, 1]))
 
@@ -1165,7 +1364,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
                 relax.op.strided_slice(rois, axes=[1], begin=[1], end=[5])
             )
             boxes = self.block_builder.emit(
-                relax.op.subtract(boxes, relax.const(0.5, rois.struct_info.dtype))
+                relax.op.subtract(boxes, relax.const(0.5, rois.ty.dtype))
             )
             rois = self.block_builder.emit(relax.op.concat([batch_indices, boxes], axis=1))
 
@@ -1195,7 +1394,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
 
         x = self.env[node.args[0]]
         channel = int(self.shape_of(x)[1])
-        dtype = x.struct_info.dtype
+        dtype = x.ty.dtype.dtype
         gamma = self.env.get(node.args[1], relax.const(np.ones(channel), dtype=dtype))
         beta = self.env.get(node.args[2], relax.const(np.zeros(channel), dtype=dtype))
         eps = node.args[4] if node.args[4] else 1e-05
@@ -1244,7 +1443,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         index = self.env[node.args[2]]
         value = node.args[3]
 
-        value_const = relax.const(value, x.struct_info.dtype)
+        value_const = relax.const(value, x.ty.dtype.dtype)
         src = self.block_builder.emit(relax.op.broadcast_to(value_const, self.shape_of(index)))
 
         return self.block_builder.emit(relax.op.scatter_elements(x, index, src, axis=dim))
@@ -1282,8 +1481,12 @@ class ExportedProgramImporter(BaseFXGraphImporter):
 
     ########## Symbolic Shape Constraints ##########
 
-    def _symbolic_comparison(self, _: fx.Node) -> relax.Expr:
-        return self.block_builder.emit(relax.const(True, dtype="bool"))
+    def _symbolic_comparison(self, intrinsic_op: Callable) -> Callable:
+        def convert(node: fx.Node) -> relax.Expr:
+            lhs, rhs = self.retrieve_args(node)
+            return self.block_builder.emit(relax.prim_value(intrinsic_op(lhs, rhs)))
+
+        return convert
 
     ########## Higher-Order Ops ##########
 
@@ -1338,7 +1541,37 @@ class ExportedProgramImporter(BaseFXGraphImporter):
                 raise ValueError(f"Unsupported op {node.op}")
 
         assert output_args is not None
-        return output_args
+        return self._flatten_output_args(output_args)
+
+    @staticmethod
+    def _flatten_output_args(output_args) -> tuple[relax.Expr, ...]:
+        """Flatten output args into a tuple of Relax expressions.
+
+        ExportedProgram output trees contain nested Python tuple/list containers
+        (e.g. mutation outputs + user tuple outputs). Emitting nested Python tuples
+        directly through FFI may construct invalid Relax tuples.
+        """
+
+        flattened: list[relax.Expr] = []
+
+        def _visit(value):
+            if isinstance(value, relax.Expr):
+                flattened.append(value)
+            elif isinstance(value, list | tuple):
+                for item in value:
+                    _visit(item)
+            elif value is None:
+                # Preserve explicit None outputs as Relax null objects.
+                flattened.append(relax.op.null_value())
+            else:
+                raise ValueError(f"Unsupported output type in exported graph output: {type(value)}")
+
+        _visit(output_args)
+
+        if not flattened:
+            raise ValueError("Exported graph produced no Relax outputs")
+
+        return tuple(flattened)
 
     def _import_branch_subgraph(
         self,
@@ -1353,7 +1586,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         graph_module : torch.fx.GraphModule
             The branch subgraph (e.g. true_graph_0 / false_graph_0).
         operands : list[relax.Expr]
-            The operands passed to the cond; used to derive parameter struct_info.
+            The operands passed to the cond; used to derive parameter ty.
         name_hint : str
             A hint for the function name (e.g. "cond_true_branch_0").
 
@@ -1384,25 +1617,21 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             placeholders = [n for n in nodes if n.op == "placeholder"]
             params = []
             for ph, operand in zip(placeholders, operands):
-                if hasattr(operand, "struct_info") and isinstance(
-                    operand.struct_info, relax.TensorStructInfo
-                ):
-                    orig_si = operand.struct_info
-                    # Create fresh SizeVars to avoid sharing with the caller function.
+                if hasattr(operand, "ty") and isinstance(operand.ty, relax.TensorType):
+                    orig_si = operand.ty
+                    # Create fresh symbolic variables to avoid sharing with the caller function.
                     if orig_si.shape is not None:
                         new_shape = [
-                            tvm.tirx.SizeVar(s.name, s.dtype)
-                            if isinstance(s, tvm.tirx.SizeVar)
-                            else s
+                            tvm.ir.Var(s.name, s.ty) if tvm.ir.is_prim_var(s) else s
                             for s in orig_si.shape
                         ]
-                        si = relax.TensorStructInfo(new_shape, orig_si.dtype)
+                        si = relax.TensorType(new_shape, orig_si.dtype)
                     else:
                         si = orig_si
-                elif hasattr(operand, "struct_info"):
-                    si = operand.struct_info
+                elif hasattr(operand, "ty"):
+                    si = operand.ty
                 else:
-                    si = relax.ObjectStructInfo()
+                    si = relax.AnyType()
                 param = relax.Var(ph.name, si)
                 params.append(param)
                 self.env[ph] = param
@@ -1503,7 +1732,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             "expm1.default": lambda node: self.block_builder.emit(
                 relax.op.subtract(
                     relax.op.exp(self.env[node.args[0]]),
-                    relax.const(1.0, self.env[node.args[0]].struct_info.dtype),
+                    relax.const(1.0, self.env[node.args[0]].ty.dtype.dtype),
                 )
             ),
             "floor.default": self._unary_op(relax.op.floor),
@@ -1523,10 +1752,13 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             "log2.default": self._log2,
             "log10.default": self._log10,
             "log1p.default": self._log1p,
-            "logical_not.default": self._unary_op(relax.op.logical_not),
-            "logical_and.default": self._binary_op(relax.op.logical_and, operator.and_),
+            "logical_not.default": self._logical_not,
+            "logical_and.default": self._logical_and,
+            "logical_or.default": self._logical_or,
+            "logical_xor.default": self._logical_xor,
             "log_softmax.int": self._log_softmax,
             "_log_softmax.default": self._log_softmax,
+            "neg": lambda node: operator.neg(self.retrieve_args(node)[0]),
             "neg.default": self._unary_op(relax.op.negative),
             "pad.default": self._pad,
             "constant_pad_nd.default": self._constant_pad_nd,
@@ -1565,9 +1797,11 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             "triu.default": self._tril_triu(relax.op.triu),
             "trunc.default": self._unary_op(relax.op.trunc),
             # binary
+            "add": self._binary_op(relax.op.add, operator.add),
             "add.Tensor": self._binary_op(relax.op.add, operator.add),
             "add.Scalar": self._binary_op(relax.op.add, operator.add),
             "add_.Tensor": self._binary_op(relax.op.add, operator.add),
+            "atan2.default": self._binary_op(relax.op.atan2, torch.atan2),
             "bitwise_and.Tensor": self._binary_op(relax.op.bitwise_and, operator.and_),
             "bitwise_and.Scalar": self._binary_op(relax.op.bitwise_and, operator.and_),
             "bitwise_or_.Scalar": self._binary_op(relax.op.bitwise_or, operator.or_),
@@ -1582,6 +1816,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             "eq.Scalar": self._binary_op(relax.op.equal, operator.eq),
             "eq.Tensor": self._binary_op(relax.op.equal, operator.eq),
             "floor_divide.default": self._binary_op(relax.op.floor_divide, operator.floordiv),
+            "floordiv": self._binary_op(relax.op.floor_divide, operator.floordiv),
             "fmod.Scalar": self._fmod,
             "fmod.Tensor": self._fmod,
             "logaddexp.default": self._binary_op(relax.op.log_add_exp, torch.logaddexp),
@@ -1607,6 +1842,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             "minimum.default": self._binary_op(relax.op.minimum, torch.minimum),
             "remainder.Tensor": self._binary_op(relax.op.floor_mod, operator.mod),
             "remainder.Scalar": self._binary_op(relax.op.floor_mod, operator.mod),
+            "mod": self._binary_op(relax.op.floor_mod, operator.mod),
             "mul": self._binary_op(relax.op.multiply, operator.mul),
             "mul.Tensor": self._binary_op(relax.op.multiply, operator.mul),
             "mul.Scalar": self._binary_op(relax.op.multiply, operator.mul),
@@ -1617,8 +1853,9 @@ class ExportedProgramImporter(BaseFXGraphImporter):
                 relax.op.outer(self.env[node.args[0]], self.env[node.args[1]])
             ),
             "pow.Scalar": self._binary_op(relax.op.power, operator.pow),
-            "pow.Tensor_Scalar": self._binary_op(relax.op.power, operator.pow),
+            "pow.Tensor_Scalar": self._pow,
             "pow.Tensor_Tensor": self._binary_op(relax.op.power, operator.pow),
+            "sub": self._binary_op(relax.op.subtract, operator.sub),
             "sub.Tensor": self._binary_op(relax.op.subtract, operator.sub),
             "sub.Scalar": self._binary_op(relax.op.subtract, operator.sub),
             "__and__.Tensor": self._binary_op(relax.op.bitwise_and, operator.and_),
@@ -1669,6 +1906,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             "linear.default": self._linear,
             "lstm.input": self._lstm,
             "gru.input": self._gru,
+            "rnn_tanh.input": self._rnn_tanh,
             "max_pool1d.default": self._max_pool1d,
             "max_pool2d.default": self._max_pool2d,
             "max_pool2d_with_indices.default": self._max_pool2d_with_indices,
@@ -1802,20 +2040,22 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             "item.default": self._item,
             "sym_size.int": self._sym_size_int,
             "_local_scalar_dense.default": self._item,
-            # symbolic shape constraints (no-ops for compilation)
+            # symbolic shape operations and constraints
             "sym_constrain_range_for_size.default": lambda node: self.env[node.args[0]],
             "_assert_scalar.default": lambda node: self.env[node.args[0]],
-            "ge": self._symbolic_comparison,
-            "le": self._symbolic_comparison,
-            "gt": self._symbolic_comparison,
-            "lt": self._symbolic_comparison,
+            "ge": self._symbolic_comparison(operator.ge),
+            "le": self._symbolic_comparison(operator.le),
+            "gt": self._symbolic_comparison(operator.gt),
+            "lt": self._symbolic_comparison(operator.lt),
+            "eq": self._symbolic_comparison(operator.eq),
+            "ne": self._symbolic_comparison(operator.ne),
             # higher-order ops
             "cond": self._cond,
         }
 
     def _process_derived_symbol(
         self, symbol, torch_symbol_to_relax_var: dict[str, tvm.tirx.Var]
-    ) -> tuple[str, tvm.tirx.PrimExpr | None]:
+    ) -> tuple[str, tvm.tirx.Expr | None]:
         """Process a sympy symbol to generate a descriptive name and TIR expression."""
         import sympy
 
@@ -1831,7 +2071,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
                 term = tvm.tirx.IntImm("int64", int(arg))
             elif isinstance(arg, sympy.Symbol):
                 term = torch_symbol_to_relax_var.setdefault(
-                    str(arg), tvm.tirx.SizeVar(str(arg), "int64")
+                    str(arg), tvm.tirx.Var(str(arg), "int64")
                 )
             else:
                 _, term = self._process_derived_symbol(arg, torch_symbol_to_relax_var)
@@ -1848,12 +2088,12 @@ class ExportedProgramImporter(BaseFXGraphImporter):
 
         if isinstance(tir_expr, tvm.tirx.Add):
             for const, var in [(tir_expr.a, tir_expr.b), (tir_expr.b, tir_expr.a)]:
-                if isinstance(const, tvm.tirx.IntImm) and isinstance(var, tvm.tirx.Var):
+                if isinstance(const, tvm.tirx.IntImm) and tvm.ir.is_prim_var(var):
                     return f"{var.name}___{const.value}", tir_expr
 
         if isinstance(tir_expr, tvm.tirx.Mul):
             for const, var in [(tir_expr.a, tir_expr.b), (tir_expr.b, tir_expr.a)]:
-                if isinstance(const, tvm.tirx.IntImm) and isinstance(var, tvm.tirx.Var):
+                if isinstance(const, tvm.tirx.IntImm) and tvm.ir.is_prim_var(var):
                     return f"{var.name}_{const.value}", tir_expr
 
         return str(symbol), tir_expr
@@ -1879,10 +2119,11 @@ class ExportedProgramImporter(BaseFXGraphImporter):
                             None if math.isinf(float(value_range.upper)) else int(value_range.upper)
                         )
 
-                        symbol_name, _ = self._process_derived_symbol(
+                        symbol_name, derived_expr = self._process_derived_symbol(
                             symbol, torch_symbol_to_relax_var
                         )
-                        range_constraints[symbol_name] = (lower, upper)
+                        if derived_expr is None:
+                            range_constraints[symbol_name] = (lower, upper)
 
                     except (OverflowError, AttributeError, TypeError):
                         continue
@@ -1890,14 +2131,17 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         named_buffers = OrderedDict(exported_program.named_buffers())
         for spec in exported_program.graph_signature.input_specs:
             name_hint = spec.arg.name
+            torch_shape = None
+            torch_dtype = None
             if spec.kind is torch.export.graph_signature.InputKind.CONSTANT_TENSOR:
                 torch_shape = exported_program.tensor_constants[spec.target].shape
                 torch_dtype = exported_program.tensor_constants[spec.target].dtype
             elif spec.kind is torch.export.graph_signature.InputKind.USER_INPUT:
                 for node in exported_program.graph.find_nodes(op="placeholder", target=spec.target):
-                    if node.name == name_hint and "tensor_meta" in node.meta:
-                        torch_shape = node.meta["tensor_meta"].shape
-                        torch_dtype = node.meta["tensor_meta"].dtype
+                    tensor_meta = node.meta.get("tensor_meta", node.meta.get("val"))
+                    if node.name == name_hint and tensor_meta is not None:
+                        torch_shape = tensor_meta.shape
+                        torch_dtype = tensor_meta.dtype
                         break
             elif spec.kind is torch.export.graph_signature.InputKind.BUFFER:
                 torch_shape = named_buffers[spec.target].shape
@@ -1907,24 +2151,28 @@ class ExportedProgramImporter(BaseFXGraphImporter):
                 torch_dtype = exported_program.state_dict[spec.target].dtype
             else:
                 raise ValueError(f"Unsupported input kind: {spec.kind}")
+            if torch_shape is None or torch_dtype is None:
+                raise ValueError(f'Cannot determine shape and dtype for input "{name_hint}"')
 
             relax_shape = []
             for s in torch_shape:
                 if isinstance(s, torch.SymInt):
                     sympy_node = s.node.expr if hasattr(s.node, "expr") else s.node
-                    symbol_name, _ = self._process_derived_symbol(
+                    symbol_name, derived_expr = self._process_derived_symbol(
                         sympy_node, torch_symbol_to_relax_var
                     )
-
-                    size_var = torch_symbol_to_relax_var.setdefault(
-                        symbol_name, tvm.tirx.SizeVar(symbol_name, "int64")
-                    )
-                    relax_shape.append(size_var)
+                    if derived_expr is not None:
+                        relax_shape.append(derived_expr)
+                    else:
+                        shape_var = torch_symbol_to_relax_var.setdefault(
+                            symbol_name, tvm.tirx.Var(symbol_name, "int64")
+                        )
+                        relax_shape.append(shape_var)
                 else:
                     relax_shape.append(s)
             dtype = self._convert_data_type(torch_dtype)
 
-            relax_var = relax.Var(name_hint, relax.TensorStructInfo(relax_shape, dtype))
+            relax_var = relax.Var(name_hint, relax.TensorType(relax_shape, dtype))
             if spec.kind is torch.export.graph_signature.InputKind.USER_INPUT:
                 user_inputs[name_hint] = relax_var
             else:
@@ -1995,7 +2243,22 @@ class ExportedProgramImporter(BaseFXGraphImporter):
                 output_args = self._translate_fx_graph(
                     exported_program.graph_module, nodes, inputs_vars, custom_ops
                 )
-                assert isinstance(output_args, tuple | relax.Tuple)
+                output_args = self._flatten_output_args(output_args)
+
+                # Functionalization in torch.export prepends mutation outputs
+                # (e.g. buffer mutations from in-place ops such as `copy_`) to the
+                # graph outputs. Only user-facing outputs should be returned so the
+                # Relax function matches the original module's calling convention.
+                output_kind = torch.export.graph_signature.OutputKind
+                output_specs = exported_program.graph_signature.output_specs
+                if len(output_specs) == len(output_args):
+                    user_outputs = tuple(
+                        arg
+                        for arg, spec in zip(output_args, output_specs)
+                        if spec.kind in (output_kind.USER_OUTPUT, output_kind.LOSS_OUTPUT)
+                    )
+                    if user_outputs:
+                        output_args = user_outputs
 
                 if unwrap_unit_return_tuple and len(output_args) == 1:
                     ret = output_args[0]

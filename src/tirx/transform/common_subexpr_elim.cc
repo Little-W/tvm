@@ -49,6 +49,10 @@
  *   - It is not a leaf (Var, IntImm, FloatImm, StringImm).
  *   - It does not contain Call or BufferLoad (side-effects / memory dependence).
  *   - It is not Ramp or Broadcast (hardware-specific vector ops).
+ *   - It is not bool-typed. Boolean predicates are kept inline because the
+ *     consumer (if / Select / assert) reads more clearly with the condition
+ *     spelled out, and downstream simplification benefits from seeing the
+ *     predicate directly.
  *
  * Scope tree
  * ----------
@@ -64,9 +68,9 @@
 #include <tvm/ffi/extra/structural_hash.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ffi/string.h>
+#include <tvm/ir/prim/expr.h>
 #include <tvm/ir/transform.h>
 #include <tvm/tirx/analysis.h>
-#include <tvm/tirx/expr.h>
 #include <tvm/tirx/expr_functor.h>
 #include <tvm/tirx/function.h>
 #include <tvm/tirx/stmt.h>
@@ -76,9 +80,11 @@
 #include <algorithm>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "../../support/ordered_map.h"
 #include "../analysis/check_contains.h"
 
 namespace tvm {
@@ -235,8 +241,16 @@ class CSEPlanner : public StmtExprVisitor {
     int consumed{0};
   };
 
-  /*! \brief Expression table keyed by structural equality (ExprDeepEqual). */
-  using ExprTable = std::unordered_map<PrimExpr, ExprEntry, ffi::StructuralHash, ExprDeepEqual>;
+  /*!
+   * \brief Expression table keyed by structural equality (ExprDeepEqual).
+   *
+   * An insertion-ordered map so that iteration visits entries in discovery
+   * (program) order. This makes the plan — and hence cse_v numbering —
+   * deterministic. A plain unordered_map iterates in hash order, and
+   * StructuralHash hashes free variables by object identity, which varies
+   * between processes (ASLR).
+   */
+  using ExprTable = support::OrderedMap<PrimExpr, ExprEntry, ffi::StructuralHash, ExprDeepEqual>;
 
   // ------------------------------------------------------------------
   // Eligibility predicates
@@ -245,14 +259,14 @@ class CSEPlanner : public StmtExprVisitor {
   /*!
    * \brief Check if an expression node type is forbidden for CSE.
    *
-   * Call nodes may have side effects. BufferLoad nodes depend on memory
+   * Call nodes may have side effects. TensorLoad nodes depend on memory
    * state and cannot be safely hoisted or deduplicated.
    *
    * \param expr The expression to check.
    * \return true if the expression is a Call or BufferLoad.
    */
   static bool IsForbiddenNode(const PrimExpr& expr) {
-    return (expr.as<CallNode>() != nullptr || expr.as<BufferLoadNode>() != nullptr);
+    return (expr.as<CallNode>() != nullptr || expr.as<TensorLoadNode>() != nullptr);
   }
 
   /*!
@@ -263,17 +277,28 @@ class CSEPlanner : public StmtExprVisitor {
    *   - Not a Call or BufferLoad (side effects / memory dependence).
    *   - Not Ramp or Broadcast (hardware-specific vector construction).
    *   - Does not transitively contain any forbidden node.
+   *   - Is not bool-typed (predicates are kept inline for readability and
+   *     downstream simplification).
    *
    * \param expr The expression to check.
    * \return true if the expression can participate in CSE.
    */
   static bool IsEligible(const PrimExpr& expr) {
-    if (expr.as<IntImmNode>() || expr.as<FloatImmNode>() || expr.as<StringImmNode>() ||
+    if (expr.as<IntImmNode>() || expr.as<FloatImmNode>() || expr.as<prim::StringImmNode>() ||
         expr.as<VarNode>()) {
       return false;
     }
     if (IsForbiddenNode(expr)) return false;
-    if (expr.as<RampNode>() || expr.as<BroadcastNode>()) return false;
+    if (expr.as<prim::RampNode>() || expr.as<prim::BroadcastNode>()) return false;
+    // Reject bool-typed expressions. Boolean predicates almost always feed an
+    // if / Select / assert, where reading the condition inline is clearer than
+    // going through a `cse_v: bool = (a < b)` temporary, and where downstream
+    // simplification (ProveCondition, branch elimination) benefits from seeing
+    // the predicate directly. BoolImm is already filtered above as an IntImm
+    // leaf, so this rule only affects compound bool expressions
+    // (LT/LE/GT/GE/EQ/NE/And/Or/Not/Cast-to-bool/Select-of-bool).
+    PrimType expr_ty = expr.ty();
+    if (expr_ty.MatchesCode(DLDataTypeCode::kDLBool)) return false;
     if (CheckContains::ExprContains(expr, IsForbiddenNode)) return false;
     return true;
   }
@@ -298,15 +323,15 @@ class CSEPlanner : public StmtExprVisitor {
     struct Replacer : public ExprMutator {
       ExprDeepEqual eq;
       PrimExpr target, replacement;
-      PrimExpr VisitExpr(const PrimExpr& e) final {
-        if (eq(e, target)) return replacement;
+      Expr VisitExpr(const Expr& e) final {
+        if (auto prim = e.as<PrimExpr>(); prim && eq(prim.value(), target)) return replacement;
         return ExprMutator::VisitExpr(e);
       }
     };
     Replacer r;
     r.target = target;
     r.replacement = replacement;
-    return r.VisitExpr(body);
+    return r.VisitExpr(body).as_or_throw<PrimExpr>();
   }
 
   // ------------------------------------------------------------------
@@ -452,34 +477,34 @@ class CSEPlanner : public StmtExprVisitor {
     StmtExprVisitor::VisitExpr_(op);                       \
     RecordExpr(ffi::GetRef<PrimExpr>(op), {op->a, op->b}); \
   }
-  CSE_VISIT_BINARY(AddNode)
-  CSE_VISIT_BINARY(SubNode)
-  CSE_VISIT_BINARY(MulNode)
-  CSE_VISIT_BINARY(DivNode)
-  CSE_VISIT_BINARY(ModNode)
-  CSE_VISIT_BINARY(FloorDivNode)
-  CSE_VISIT_BINARY(FloorModNode)
-  CSE_VISIT_BINARY(MinNode)
-  CSE_VISIT_BINARY(MaxNode)
-  CSE_VISIT_BINARY(EQNode)
-  CSE_VISIT_BINARY(NENode)
-  CSE_VISIT_BINARY(LTNode)
-  CSE_VISIT_BINARY(LENode)
-  CSE_VISIT_BINARY(GTNode)
-  CSE_VISIT_BINARY(GENode)
-  CSE_VISIT_BINARY(AndNode)
-  CSE_VISIT_BINARY(OrNode)
+  CSE_VISIT_BINARY(prim::AddNode)
+  CSE_VISIT_BINARY(prim::SubNode)
+  CSE_VISIT_BINARY(prim::MulNode)
+  CSE_VISIT_BINARY(prim::DivNode)
+  CSE_VISIT_BINARY(prim::ModNode)
+  CSE_VISIT_BINARY(prim::FloorDivNode)
+  CSE_VISIT_BINARY(prim::FloorModNode)
+  CSE_VISIT_BINARY(prim::MinNode)
+  CSE_VISIT_BINARY(prim::MaxNode)
+  CSE_VISIT_BINARY(prim::EQNode)
+  CSE_VISIT_BINARY(prim::NENode)
+  CSE_VISIT_BINARY(prim::LTNode)
+  CSE_VISIT_BINARY(prim::LENode)
+  CSE_VISIT_BINARY(prim::GTNode)
+  CSE_VISIT_BINARY(prim::GENode)
+  CSE_VISIT_BINARY(prim::AndNode)
+  CSE_VISIT_BINARY(prim::OrNode)
 #undef CSE_VISIT_BINARY
 
-  void VisitExpr_(const NotNode* op) override {
+  void VisitExpr_(const prim::NotNode* op) override {
     StmtExprVisitor::VisitExpr_(op);
     RecordExpr(ffi::GetRef<PrimExpr>(op), {op->a});
   }
-  void VisitExpr_(const CastNode* op) override {
+  void VisitExpr_(const prim::CastNode* op) override {
     StmtExprVisitor::VisitExpr_(op);
     RecordExpr(ffi::GetRef<PrimExpr>(op), {op->value});
   }
-  void VisitExpr_(const SelectNode* op) override {
+  void VisitExpr_(const prim::SelectNode* op) override {
     StmtExprVisitor::VisitExpr_(op);
     RecordExpr(ffi::GetRef<PrimExpr>(op), {op->condition, op->true_value, op->false_value});
   }
@@ -492,7 +517,7 @@ class CSEPlanner : public StmtExprVisitor {
    * extracting expressions that may reference the Let-bound variable
    * to a position before the containing statement where it is undefined.
    */
-  void VisitExpr_(const LetNode* op) override {
+  void VisitExpr_(const prim::LetNode* op) override {
     VisitExpr(op->value);
     ++let_depth_;
     VisitExpr(op->body);
@@ -578,8 +603,9 @@ class CSEPlanner : public StmtExprVisitor {
    * \brief Convert the accumulated expression table into InsertBefore + ExprRemap tables.
    *
    * Algorithm (shallower-first with repr propagation):
-   *   1. Collect all entries and sort by expr_depth ascending (shallower first),
-   *      with structural hash as tie-breaker for determinism.
+   *   1. Collect all entries and sort by expr_depth ascending (shallower first).
+   *      The stable sort over the insertion-ordered table keeps entries of
+   *      equal depth in discovery (program) order, so the plan is deterministic.
    *   2. Compute independent occurrence counts from the DAG children.
    *      For each parent P with count >= 2, its children's consumed counts
    *      are incremented by `(P.count - 1) * multiplicity` (the Bind value
@@ -596,7 +622,8 @@ class CSEPlanner : public StmtExprVisitor {
    * \return A pair of (InsertBeforeTable, ExprRemapTable).
    */
   std::pair<InsertBeforeTable, ExprRemapTable> ComputePlan() {
-    // Step 1: Sort entries by depth ascending (shallower first), hash for determinism
+    // Step 1: Sort entries by depth ascending (shallower first). table_ iterates
+    // in discovery order, which the stable sort preserves among equal depths.
     std::vector<std::pair<PrimExpr, ExprEntry*>> all_entries;
     for (auto& kv : table_) {
       all_entries.push_back({kv.first, &kv.second});
@@ -605,10 +632,7 @@ class CSEPlanner : public StmtExprVisitor {
     std::stable_sort(
         all_entries.begin(), all_entries.end(),
         [](const std::pair<PrimExpr, ExprEntry*>& a, const std::pair<PrimExpr, ExprEntry*>& b) {
-          if (a.second->expr_depth != b.second->expr_depth)
-            return a.second->expr_depth < b.second->expr_depth;
-          ffi::StructuralHash hasher;
-          return hasher(a.first) < hasher(b.first);
+          return a.second->expr_depth < b.second->expr_depth;
         });
 
     // Step 2: Compute consumed counts in ExprEntry from the DAG.
@@ -640,7 +664,7 @@ class CSEPlanner : public StmtExprVisitor {
       // entry->repr may already contain CSE vars from shallower entries.
       ++counter;
       std::string name = "cse_v" + std::to_string(counter);
-      Var cse_var(name, entry->repr.dtype());
+      Var cse_var(name, entry->repr.ty());
       Stmt bind = Bind(cse_var, entry->repr);
 
       // Step 3c: Record in output tables.
@@ -654,7 +678,8 @@ class CSEPlanner : public StmtExprVisitor {
       // recomputing the sub-expression.
       for (auto& [other_expr, other_entry] : all_entries) {
         if (other_entry->expr_depth <= entry->expr_depth) continue;
-        other_entry->repr = SubstituteSubexpr(other_entry->repr, entry->repr, cse_var);
+        other_entry->repr =
+            SubstituteSubexpr(other_entry->repr, entry->repr, cse_var.as_or_throw<PrimExpr>());
       }
     }
 
@@ -723,9 +748,11 @@ class CSERewriter : public StmtExprMutator {
    * Checks the remap table before recursing — if the full expression matches,
    * it is replaced without visiting children.
    */
-  PrimExpr VisitExpr(const PrimExpr& e) override {
-    auto it = expr_remap_.find(e);
-    if (it != expr_remap_.end()) return it->second;
+  Expr VisitExpr(const Expr& e) override {
+    if (auto prim_expr = e.as<PrimExpr>()) {
+      auto it = expr_remap_.find(prim_expr.value());
+      if (it != expr_remap_.end()) return it->second;
+    }
     return StmtExprMutator::VisitExpr(e);
   }
 
@@ -736,12 +763,41 @@ class CSERewriter : public StmtExprMutator {
    * before recursing. If insertions are planned, wraps the visited result
    * in a SeqStmt with the Bind statements prepended. SeqStmt flattening
    * ensures correct structure regardless of context.
+   *
+   * The same statement object can occur at several tree positions (loop
+   * unrolling shares loop-invariant subtrees), and each occurrence hits the
+   * pointer-keyed plan entry. Re-emitting the planned Binds verbatim would
+   * define each cse var once per occurrence and the result would no longer
+   * be SSA, so only the first occurrence materializes the plan as-is; later
+   * occurrences bind fresh vars and substitute them through both the Bind
+   * values and their copy of the subtree.
    */
   Stmt VisitStmt(const Stmt& stmt) override {
     auto it = insert_before_.find(stmt);
     Stmt visited = StmtExprMutator::VisitStmt(stmt);
     if (it != insert_before_.end()) {
-      ffi::Array<Stmt> new_stmts(it->second.begin(), it->second.end());
+      ffi::Array<Stmt> new_stmts;
+      if (materialized_.insert(stmt.get()).second) {
+        new_stmts = ffi::Array<Stmt>(it->second.begin(), it->second.end());
+      } else {
+        std::unordered_map<const VarNode*, PrimExpr> remap;
+        auto lookup = [&remap](const Var& v) -> ffi::Optional<Expr> {
+          auto rit = remap.find(v.get());
+          if (rit != remap.end()) return Expr(rit->second);
+          return std::nullopt;
+        };
+        for (const Stmt& s : it->second) {
+          const BindNode* bind = s.as<BindNode>();
+          TVM_FFI_ICHECK(bind != nullptr);
+          // Deeper Bind values may reference shallower cse vars of this same
+          // insertion point; route them through the fresh vars as well.
+          Expr value = Substitute(bind->value, lookup);
+          Var fresh(bind->var->name, bind->var->ty.as_or_throw<PrimType>());
+          remap[bind->var.get()] = fresh.as_or_throw<PrimExpr>();
+          new_stmts.push_back(Bind(fresh, value));
+        }
+        visited = Substitute(visited, lookup);
+      }
       new_stmts.push_back(visited);
       return SeqStmt(new_stmts);
     }
@@ -749,10 +805,12 @@ class CSERewriter : public StmtExprMutator {
   }
 
  private:
-  /*! \brief Plan: stmts to insert before each target. */
+  /*! \brief Plan: stmts to insert each target (keyed by object identity). */
   InsertBeforeTable insert_before_;
   /*! \brief Plan: expressions to replace with CSE vars. */
   ExprRemapTable expr_remap_;
+  /*! \brief Insertion targets whose plan has already been materialized once. */
+  std::unordered_set<const StmtNode*> materialized_;
 };
 
 // ============================================================================

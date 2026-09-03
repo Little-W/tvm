@@ -54,27 +54,30 @@ class DataTypeLegalizer : public StmtExprMutator {
   Stmt VisitStmt_(const SBlockRealizeNode* op) override;
   Stmt VisitStmt_(const SBlockNode* op) override;
   Stmt VisitStmt_(const BindNode* op) override;
-  PrimExpr VisitExpr_(const VarNode* op) override;
-  PrimExpr VisitExpr_(const SelectNode* op) override;
-  PrimExpr VisitExpr_(const RampNode* op) override;
-  PrimExpr VisitExpr_(const AddNode* op) override;
-  PrimExpr VisitExpr_(const SubNode* op) override;
-  PrimExpr VisitExpr_(const MulNode* op) override;
-  PrimExpr VisitExpr_(const DivNode* op) override;
-  PrimExpr VisitExpr_(const ModNode* op) override;
-  PrimExpr VisitExpr_(const FloorDivNode* op) override;
-  PrimExpr VisitExpr_(const FloorModNode* op) override;
-  PrimExpr VisitExpr_(const MinNode* op) override;
-  PrimExpr VisitExpr_(const MaxNode* op) override;
-  PrimExpr VisitExpr_(const EQNode* op) override;
-  PrimExpr VisitExpr_(const NENode* op) override;
-  PrimExpr VisitExpr_(const LTNode* op) override;
-  PrimExpr VisitExpr_(const LENode* op) override;
-  PrimExpr VisitExpr_(const GTNode* op) override;
-  PrimExpr VisitExpr_(const GENode* op) override;
-  PrimExpr VisitExpr_(const CallNode* op) override;
-  PrimExpr VisitExpr_(const CastNode* op) override;
-  PrimExpr VisitExpr_(const LetNode* op) override;
+  Expr VisitExpr_(const VarNode* op) override;
+  Expr VisitExpr_(const prim::SelectNode* op) override;
+  Expr VisitExpr_(const prim::RampNode* op) override;
+  Expr VisitExpr_(const prim::AddNode* op) override;
+  Expr VisitExpr_(const prim::SubNode* op) override;
+  Expr VisitExpr_(const prim::MulNode* op) override;
+  Expr VisitExpr_(const prim::DivNode* op) override;
+  Expr VisitExpr_(const prim::ModNode* op) override;
+  Expr VisitExpr_(const prim::FloorDivNode* op) override;
+  Expr VisitExpr_(const prim::FloorModNode* op) override;
+  Expr VisitExpr_(const prim::MinNode* op) override;
+  Expr VisitExpr_(const prim::MaxNode* op) override;
+  Expr VisitExpr_(const prim::EQNode* op) override;
+  Expr VisitExpr_(const prim::NENode* op) override;
+  Expr VisitExpr_(const prim::LTNode* op) override;
+  Expr VisitExpr_(const prim::LENode* op) override;
+  Expr VisitExpr_(const prim::GTNode* op) override;
+  Expr VisitExpr_(const prim::GENode* op) override;
+  Expr VisitExpr_(const CallNode* op) override;
+  Expr VisitExpr_(const prim::CastNode* op) override;
+  Expr VisitExpr_(const prim::LetNode* op) override;
+
+  /*! \brief Whether to clamp shift amounts after narrowing signed integers. */
+  virtual bool ShouldClampShiftAmounts() const { return false; }
 
   using StmtExprMutator::VisitExpr_;
   using StmtExprMutator::VisitStmt_;
@@ -101,24 +104,24 @@ class IndexDataTypeRewriter : public DataTypeLegalizer {
   using Parent::VisitExpr_;
   using Parent::VisitStmt_;
 
-  Buffer VisitBufferDef(const Buffer& buffer, bool alloc_data) override;
-  Buffer VisitBufferUse(const Buffer& buffer) override;
+  BufferVar VisitBufferDef(const BufferVar& buffer, bool alloc_data) override;
+  BufferVar VisitBufferUse(const BufferVar& buffer) override;
   Stmt VisitStmt_(const SBlockRealizeNode* op) override;
   Stmt VisitStmt_(const SBlockNode* op) override;
   Stmt VisitStmt_(const BufferStoreNode* op) override;
   Stmt VisitStmt_(const AttrStmtNode* op) override;
-  PrimExpr VisitExpr_(const BufferLoadNode* op) override;
+  Expr VisitExpr_(const TensorLoadNode* op) override;
   ffi::Array<PrimExpr> VisitIndices(ffi::Array<PrimExpr> indices);
   Stmt VisitStmt_(const IfThenElseNode* op) override;
   Stmt VisitStmt_(const BindNode* op) override;
-  PrimExpr VisitExpr_(const EQNode* op) override;
-  PrimExpr VisitExpr_(const NENode* op) override;
-  PrimExpr VisitExpr_(const LTNode* op) override;
-  PrimExpr VisitExpr_(const LENode* op) override;
-  PrimExpr VisitExpr_(const GTNode* op) override;
-  PrimExpr VisitExpr_(const GENode* op) override;
-  PrimExpr VisitExpr_(const CallNode* op) override;
-  PrimExpr VisitExpr_(const SelectNode* op) override;
+  Expr VisitExpr_(const prim::EQNode* op) override;
+  Expr VisitExpr_(const prim::NENode* op) override;
+  Expr VisitExpr_(const prim::LTNode* op) override;
+  Expr VisitExpr_(const prim::LENode* op) override;
+  Expr VisitExpr_(const prim::GTNode* op) override;
+  Expr VisitExpr_(const prim::GENode* op) override;
+  Expr VisitExpr_(const CallNode* op) override;
+  Expr VisitExpr_(const prim::SelectNode* op) override;
 
   Stmt VisitStmt_(const ForNode* op) override;
 
@@ -141,21 +144,21 @@ class IndexDataTypeRewriter : public DataTypeLegalizer {
  */
 class IndexDataTypeNormalizer : public IndexDataTypeRewriter {
  public:
-  explicit IndexDataTypeNormalizer(DataType target_data_type);
+  explicit IndexDataTypeNormalizer(PrimType target_data_type);
   PrimFunc Rewrite(PrimFunc func);
 
  protected:
   using Parent = IndexDataTypeRewriter;
   using Parent::VisitExpr_;
   using Parent::VisitStmt_;
-  PrimExpr VisitExpr_(const IntImmNode* op) override;
-  PrimExpr VisitExpr_(const VarNode* op) override;
-  PrimExpr VisitExpr_(const CastNode* op) override;
+  Expr VisitExpr_(const IntImmNode* op) override;
+  Expr VisitExpr_(const VarNode* op) override;
+  Expr VisitExpr_(const prim::CastNode* op) override;
 
   /*! \brief Specifies which data type we can rewrite */
-  virtual bool CanRewriteDType(DataType dtype) const;
+  virtual bool CanRewriteDType(PrimType dtype) const;
 
-  DataType target_data_type_ = DataType::Int(64);
+  PrimType target_data_type_ = PrimType::Int(64);
 };
 
 }  // namespace tirx

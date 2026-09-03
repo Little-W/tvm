@@ -82,8 +82,8 @@ SBlockScope::SBlockScope() { data_ = ffi::make_object<SBlockScopeNode>(); }
 
 SBlockScope::SBlockScope(const ffi::Array<StmtSRef>& child_block_srefs) {
   ffi::ObjectPtr<SBlockScopeNode> n = ffi::make_object<SBlockScopeNode>();
-  SMap<Buffer, ffi::Array<StmtSRef>> buffer_readers;
-  SMap<Buffer, ffi::Array<StmtSRef>>& buffer_writers = n->buffer_writers;
+  SMap<BufferVar, ffi::Array<StmtSRef>> buffer_readers;
+  SMap<BufferVar, ffi::Array<StmtSRef>>& buffer_writers = n->buffer_writers;
   for (const StmtSRef& child_block_sref : child_block_srefs) {
     const SBlockNode* child_block = TVM_SREF_TO_SBLOCK(child_block_sref);
     // Step 1. Update `buffer_readers` and `buffer_writers` for each buffer
@@ -199,11 +199,12 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef()
       .def("s_tir.StmtSRefStmt",
            [](StmtSRef sref) -> ffi::Optional<Stmt> {
-             return ffi::GetRef<ffi::Optional<Stmt>>(sref->stmt);
+             return sref->stmt ? ffi::Optional<Stmt>(ffi::GetRef<Stmt>(sref->stmt)) : std::nullopt;
            })
       .def("s_tir.StmtSRefParent",
            [](StmtSRef sref) -> ffi::Optional<StmtSRef> {
-             return ffi::GetRef<ffi::Optional<StmtSRef>>(sref->parent);
+             return sref->parent ? ffi::Optional<StmtSRef>(ffi::GetRef<StmtSRef>(sref->parent))
+                                 : std::nullopt;
            })
       .def("s_tir.StmtSRefRootMark", StmtSRef::RootMark)
       .def("s_tir.StmtSRefInlineMark", StmtSRef::InlineMark)

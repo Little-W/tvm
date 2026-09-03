@@ -24,6 +24,8 @@
 #include <tvm/ffi/cast.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/op.h>
+#include <tvm/ir/prim/builtin.h>
 #include <tvm/tirx/builtin.h>
 #include <tvm/tirx/expr_functor.h>
 
@@ -33,7 +35,6 @@
 #include "constraint_extract.h"
 #include "int_operator.h"
 #include "pattern_match.h"
-#include "scalable_expression.h"
 
 namespace tvm {
 namespace arith {
@@ -92,10 +93,9 @@ struct ConstIntBoundAnalyzer::Entry {
   }
 };
 
-class ConstIntBoundAnalyzer::Impl
-    : public ExprFunctor<ConstIntBoundAnalyzer::Entry(const PrimExpr&)> {
+class ConstIntBoundAnalyzer::Impl : public ExprFunctor<ConstIntBoundAnalyzer::Entry(const Expr&)> {
  public:
-  explicit Impl(Analyzer* parent) : parent_(parent) {}
+  explicit Impl(AnalyzerObj* parent) : parent_(parent) {}
   /*! \brief additional bound info about expr in bound */
   struct BoundInfo {
     /*! \brief The expr */
@@ -132,7 +132,7 @@ class ConstIntBoundAnalyzer::Impl
     var_map_[var] = info;
   }
 
-  Entry VisitExpr_(const LetNode* op) final {
+  Entry VisitExpr_(const prim::LetNode* op) final {
     auto it = var_map_.find(op->var);
     // if the var has not been binded, update the info.
     if (it == var_map_.end()) {
@@ -151,35 +151,36 @@ class ConstIntBoundAnalyzer::Impl
 
   // Override visitor behaviors
   Entry VisitExprDefault_(const ffi::Object* op) final {
-    return Everything(static_cast<const PrimExprNode*>(op)->dtype);
+    return Everything(static_cast<const ExprNode*>(op)->ty.as_or_throw<PrimType>());
   }
 
-  Entry VisitExpr(const PrimExpr& expr) final {
+  Entry VisitExpr(const Expr& expr) final {
+    PrimExpr prim_expr = expr.as_or_throw<PrimExpr>();
     Entry res = ExprFunctor::VisitExpr(expr);
     tirx::ExprDeepEqual equal;
     // a linear search over additional info
     // assume we won't have a lot of conditions
     for (const BoundInfo& info : additional_info_) {
-      if (equal(expr, info.expr)) {
+      if (equal(prim_expr, info.expr)) {
         res = Intersect(res, info.bound);
       }
     }
     if (bound_) {
-      auto val = bound_->find(expr);
+      auto val = bound_->find(prim_expr);
       if (val != bound_->end()) {
-        auto everything = Everything(expr->dtype);
+        auto everything = Everything(prim_expr.ty());
         TVM_FFI_ICHECK(
             (val->second->min_value == res.min_value && val->second->max_value == res.max_value) ||
             (val->second->min_value == everything.min_value &&
              val->second->max_value == everything.max_value))
             << "Detected bound for " << expr << "conflicts with memorization";
       }
-      (*bound_)[expr] = ConstIntBound(res.min_value, res.max_value);
+      (*bound_)[prim_expr] = ConstIntBound(res.min_value, res.max_value);
     }
     return res;
   }
 
-  Entry VisitExpr_(const RampNode* op) final {
+  Entry VisitExpr_(const prim::RampNode* op) final {
     // op = {base + i * stride | 0 <= i < lanes}
     // Entry(op) = Union(Entry(base + i * stride) | 0 <= i < lanes)
     // Note that `base + i * stride` is linear w.r.t. `i`
@@ -189,9 +190,9 @@ class ConstIntBoundAnalyzer::Impl
     return Union(a, b);
   }
 
-  Entry VisitExpr_(const BroadcastNode* op) final { return VisitExpr(op->value); }
+  Entry VisitExpr_(const prim::BroadcastNode* op) final { return VisitExpr(op->value); }
 
-  Entry VisitExpr_(const CastNode* op) final {
+  Entry VisitExpr_(const prim::CastNode* op) final {
     Entry a;
 
     // int(ceil(log2(cast(n,"float64")))) is used as the
@@ -203,7 +204,7 @@ class ConstIntBoundAnalyzer::Impl
       a = VisitExpr(op->value);
     }
 
-    Entry b = Everything(op->dtype);
+    Entry b = Everything(op->ty.as_or_throw<PrimType>());
     return Intersect(a, b);
   }
 
@@ -234,7 +235,7 @@ class ConstIntBoundAnalyzer::Impl
 
   Entry VisitExpr_(const IntImmNode* op) final { return MakeBound(op->value, op->value); }
 
-  Entry VisitExpr_(const AddNode* op) final {
+  Entry VisitExpr_(const prim::AddNode* op) final {
     Entry a = VisitExpr(op->a);
     Entry b = VisitExpr(op->b);
     Entry ret;
@@ -244,7 +245,7 @@ class ConstIntBoundAnalyzer::Impl
     return ret;
   }
 
-  Entry VisitExpr_(const SubNode* op) final {
+  Entry VisitExpr_(const prim::SubNode* op) final {
     Entry a = VisitExpr(op->a);
     Entry b = VisitExpr(op->b);
     Entry ret;
@@ -254,24 +255,51 @@ class ConstIntBoundAnalyzer::Impl
     return ret;
   }
 
-  Entry VisitExpr_(const MulNode* op) final {
+  Entry VisitExpr_(const prim::MulNode* op) final {
     Entry a = VisitExpr(op->a);
     Entry b = VisitExpr(op->b);
     return BinaryOpBoundary(a, b, InfAwareMul);
   }
 
-  Entry VisitExpr_(const DivNode* op) final {
+  Entry VisitExpr_(const prim::DivNode* op) final {
     Entry a = VisitExpr(op->a);
     Entry b = AssumeNoZeroDivisor(VisitExpr(op->b));
-    return HandleDivision(a, b, op->dtype, InfAwareDiv);
+    return HandleDivision(a, b, op->ty.as_or_throw<PrimType>(), InfAwareDiv);
   }
 
-  Entry VisitExpr_(const ModNode* op) final {
+  Entry VisitExpr_(const prim::ModNode* op) final {
     Entry a = VisitExpr(op->a);
     Entry b = AssumeNoZeroDivisor(VisitExpr(op->b));
 
     if (b.min_value > 0) {
       int64_t b_max_cap = InfAwareAdd(b.max_value, -1);
+
+      // Interval-based bound of the truncated mod.
+      Entry interval_bound;
+      if (a.min_value >= 0) {
+        // 0 <= [a_min, a_max] < b_min
+        if (a.max_value < b.min_value) {
+          interval_bound = a;
+        } else {
+          // other case, we can get close to 0
+          interval_bound = MakeBound(0, std::min(a.max_value, b_max_cap));
+        }
+      } else if (a.max_value < 0) {
+        // The dividend is entirely negative. The truncated result keeps the
+        // sign of the dividend, so it is in [-(b-1), 0]. If additionally
+        // |a| < b for every value in range (a.min_value > -b.min_value),
+        // no reduction happens and the result equals a, giving the tight
+        // [a.min, a.max]. This mirrors the non-negative "return a" case
+        // above; without it the upper bound would be the loose 0.
+        if (a.min_value > -b.min_value) {
+          interval_bound = a;
+        } else {
+          interval_bound = MakeBound(std::max(a.min_value, -b_max_cap), 0);
+        }
+      } else {
+        interval_bound = MakeBound(std::max(a.min_value, -b_max_cap),
+                                   std::min(std::max(a.max_value, (int64_t)0), b_max_cap));
+      }
 
       // Try to get tighter bounds using modular set information
       if (parent_ && b.min_value == b.max_value) {
@@ -279,9 +307,19 @@ class ConstIntBoundAnalyzer::Impl
         int64_t modulus = b.min_value;
         int64_t gcd_coeff_mod = ZeroAwareGCD(mod_a->coeff, modulus);
 
-        // If gcd_coeff_mod > 1, we can get tighter bounds
-        // The result will be of the form gcd_coeff_mod * k + (base % modulus)
-        // where k ranges to cover [0, modulus - gcd_coeff_mod]
+        // If gcd_coeff_mod > 1, we can get tighter bounds.
+        // Since gcd_coeff_mod divides both mod_a->coeff and modulus, we know
+        // a == mod_a->base (mod gcd_coeff_mod). Truncated mod keeps that
+        // residue on the non-negative side and mirrors it on the negative
+        // side, so with base_mod = mod_a->base % gcd_coeff_mod (normalized
+        // to [0, gcd_coeff_mod)):
+        //   non-negative results are in {base_mod, base_mod + gcd, ...,
+        //     modulus - gcd + base_mod}
+        //   negative results (only if a can be negative) are the mirrored
+        //     set {-(modulus - gcd + neg_base), ..., -neg_base} with
+        //     neg_base = (gcd - base_mod) % gcd.
+        // The modular bound is intersected with the interval bound so a
+        // tight dividend range is never lost.
         //
         // Example: expr = (bx * 2048 + tx * 16) % 7168
         //          where bx in [0, 3584), tx in [0, 128)
@@ -291,38 +329,41 @@ class ConstIntBoundAnalyzer::Impl
         //          Without this optimization: bound = [0, 7167]
         //          With this optimization: bound = [0, 7152]
         if (gcd_coeff_mod > 1) {
-          int64_t base_mod = mod_a->base % modulus;
-          if (base_mod < 0) base_mod += modulus;
+          int64_t base_mod = mod_a->base % gcd_coeff_mod;
+          if (base_mod < 0) base_mod += gcd_coeff_mod;
           int64_t tight_max = modulus - gcd_coeff_mod + base_mod;
-          if (tight_max >= modulus) tight_max -= modulus;
-          return MakeBound(base_mod, tight_max);
+          Entry modular_bound;
+          if (a.min_value >= 0) {
+            modular_bound = MakeBound(base_mod, tight_max);
+          } else {
+            int64_t neg_base = (gcd_coeff_mod - base_mod) % gcd_coeff_mod;
+            int64_t tight_min = -(modulus - gcd_coeff_mod + neg_base);
+            if (a.max_value < 0) {
+              modular_bound = MakeBound(tight_min, -neg_base);
+            } else {
+              modular_bound = MakeBound(tight_min, tight_max);
+            }
+          }
+          return Intersect(interval_bound, modular_bound);
         }
       }
 
-      if (a.min_value >= 0) {
-        // 0 <= [a_min, a_max] < b_min
-        if (a.max_value < b.min_value) return a;
-        // other case, we can get close to 0
-        return MakeBound(0, std::min(a.max_value, b_max_cap));
-      } else {
-        return MakeBound(std::max(a.min_value, -b_max_cap),
-                         std::min(std::max(a.max_value, (int64_t)0), b_max_cap));
-      }
+      return interval_bound;
     } else {
       TVM_FFI_ICHECK(!b.is_const(0)) << "mod by zero";
       // mod by negative value is rare,
       // and we just use the simpliest rule.
-      return Everything(op->dtype);
+      return Everything(op->ty.as_or_throw<PrimType>());
     }
   }
 
-  Entry VisitExpr_(const FloorDivNode* op) final {
+  Entry VisitExpr_(const prim::FloorDivNode* op) final {
     Entry a = VisitExpr(op->a);
     Entry b = AssumeNoZeroDivisor(VisitExpr(op->b));
-    return HandleDivision(a, b, op->dtype, InfAwareFloorDiv);
+    return HandleDivision(a, b, op->ty.as_or_throw<PrimType>(), InfAwareFloorDiv);
   }
 
-  Entry VisitExpr_(const FloorModNode* op) final {
+  Entry VisitExpr_(const prim::FloorModNode* op) final {
     /* let a / b = x + y, where x is integer, y \in [0, 1)
      * floormod(a, b) = a - floordiv(a, b) * b
      * floordiv(a, b) = x
@@ -345,15 +386,38 @@ class ConstIntBoundAnalyzer::Impl
 
     if (b.min_value > 0) {
       int64_t b_max_cap = InfAwareAdd(b.max_value, -1);
+
+      // Interval-based bound of the floor mod (result is always in
+      // [0, b_max_cap] for a positive divisor).
+      Entry interval_bound;
+      if (a.min_value >= 0) {
+        // 0 <= [a_min, a_max] < b_min
+        if (a.max_value < b.min_value) {
+          interval_bound = a;
+        } else {
+          // other case, we can get close to 0
+          interval_bound = MakeBound(0, std::min(a.max_value, b_max_cap));
+        }
+      } else {
+        interval_bound = MakeBound(0, b_max_cap);
+      }
+
       // Try to get tighter bounds using modular set information
       if (parent_ && b.min_value == b.max_value) {
         ModularSet mod_a = parent_->modular_set(op->a);
         int64_t modulus = b.min_value;
         int64_t gcd_coeff_mod = ZeroAwareGCD(mod_a->coeff, modulus);
 
-        // If gcd_coeff_mod > 1, we can get tighter bounds
-        // The result will be of the form gcd_coeff_mod * k + (base % modulus)
-        // where k ranges to cover [0, modulus - gcd_coeff_mod]
+        // If gcd_coeff_mod > 1, we can get tighter bounds.
+        // Since gcd_coeff_mod divides both mod_a->coeff and modulus, we know
+        // a == mod_a->base (mod gcd_coeff_mod), and therefore
+        // floormod(a, modulus) == base_mod (mod gcd_coeff_mod), where
+        // base_mod = mod_a->base % gcd_coeff_mod (normalized to
+        // [0, gcd_coeff_mod)). The result (always in [0, modulus)) is thus
+        // in {base_mod, base_mod + gcd_coeff_mod, ...,
+        //     modulus - gcd_coeff_mod + base_mod}.
+        // The modular bound is intersected with the interval bound so a
+        // tight dividend range is never lost.
         //
         // Example: expr = (bx * 2048 + tx * 16) % 7168
         //          where bx in [0, 3584), tx in [0, 128)
@@ -363,33 +427,25 @@ class ConstIntBoundAnalyzer::Impl
         //          Without this optimization: bound = [0, 7167]
         //          With this optimization: bound = [0, 7152]
         if (gcd_coeff_mod > 1) {
-          int64_t base_mod = mod_a->base % modulus;
-          if (base_mod < 0) base_mod += modulus;
+          int64_t base_mod = mod_a->base % gcd_coeff_mod;
+          if (base_mod < 0) base_mod += gcd_coeff_mod;
           int64_t tight_max = modulus - gcd_coeff_mod + base_mod;
-          if (tight_max >= modulus) tight_max -= modulus;
-          return MakeBound(base_mod, tight_max);
+          return Intersect(interval_bound, MakeBound(base_mod, tight_max));
         }
       }
 
-      if (a.min_value >= 0) {
-        // 0 <= [a_min, a_max] < b_min
-        if (a.max_value < b.min_value) return a;
-        // other case, we can get close to 0
-        return MakeBound(0, std::min(a.max_value, b_max_cap));
-      } else {
-        return MakeBound(0, b_max_cap);
-      }
+      return interval_bound;
     } else {
       TVM_FFI_ICHECK(!b.is_const(0)) << "floormod by zero";
       int64_t b_min_cap = InfAwareAdd(b.min_value, 1);
       int64_t b_max_cap = InfAwareAdd(b.max_value, -1);
       return Intersect(MakeBound(std::min(static_cast<int64_t>(0), b_min_cap),
                                  std::max(static_cast<int64_t>(0), b_max_cap)),
-                       Everything(op->dtype));
+                       Everything(op->ty.as_or_throw<PrimType>()));
     }
   }
 
-  Entry VisitExpr_(const MinNode* op) final {
+  Entry VisitExpr_(const prim::MinNode* op) final {
     Entry a = VisitExpr(op->a);
     Entry b = VisitExpr(op->b);
     Entry ret;
@@ -398,7 +454,7 @@ class ConstIntBoundAnalyzer::Impl
     return ret;
   }
 
-  Entry VisitExpr_(const MaxNode* op) final {
+  Entry VisitExpr_(const prim::MaxNode* op) final {
     Entry a = VisitExpr(op->a);
     Entry b = VisitExpr(op->b);
     Entry ret;
@@ -407,7 +463,7 @@ class ConstIntBoundAnalyzer::Impl
     return ret;
   }
 
-  Entry VisitExpr_(const SelectNode* op) final {
+  Entry VisitExpr_(const prim::SelectNode* op) final {
     Entry a = VisitExpr(op->true_value);
     Entry b = VisitExpr(op->false_value);
     return Union(a, b);
@@ -417,19 +473,14 @@ class ConstIntBoundAnalyzer::Impl
     // only special handle >> and & which can be
     // used for index calculation.
 
-    auto curr_target = Target::Current();
-    if (op->op.same_as(tirx::builtin::shift_right())) {
+    if (op->op.same_as(prim::builtin::shift_right())) {
       return VisitRightShift(op);
-    } else if (op->op.same_as(tirx::builtin::shift_left())) {
+    } else if (op->op.same_as(prim::builtin::shift_left())) {
       return VisitLeftShift(op);
-    } else if (op->op.same_as(tirx::builtin::bitwise_and())) {
+    } else if (op->op.same_as(prim::builtin::bitwise_and())) {
       return VisitBitwiseAnd(op);
-    } else if (op->op.same_as(tirx::builtin::vscale()) && TargetHasVLA(curr_target)) {
-      auto kVScaleValues = GetVScaleValues(curr_target);
-      unsigned int max_val = *std::max_element(kVScaleValues.begin(), kVScaleValues.end());
-      return MakeBound(1, max_val);
     } else {
-      return Everything(op->dtype);
+      return Everything(op->ty.as_or_throw<PrimType>());
     }
   }
 
@@ -439,43 +490,33 @@ class ConstIntBoundAnalyzer::Impl
     if (it != var_map_.end()) {
       return it->second;
     } else {
-      return Everything(op->dtype);
-    }
-  }
-
-  Entry VisitExpr_(const SizeVarNode* op) final {
-    SizeVar v = ffi::GetRef<SizeVar>(op);
-    auto it = var_map_.find(v);
-    if (it != var_map_.end()) {
-      return it->second;
-    } else {
-      return MakeBound(0, kPosInf);
+      return Everything(op->ty.as_or_throw<PrimType>());
     }
   }
 
   Entry VisitLeftShift(const CallNode* op) {
-    Entry a = VisitExpr(op->args[0]);
-    Entry b = VisitExpr(op->args[1]);
+    Entry a = VisitExpr(op->args[0].as_or_throw<PrimExpr>());
+    Entry b = VisitExpr(op->args[1].as_or_throw<PrimExpr>());
 
     if (a.min_value < 0 || b.min_value < 0) {
       // If either operand can negative, we may run into undefined
       // behavior for some targets.  In these cases, avoid making any
       // assumptions about the result.
-      return Everything(op->dtype);
+      return Everything(op->ty.as_or_throw<PrimType>());
     }
 
     return BinaryOpBoundary(a, b, InfAwareLeftShift);
   }
 
   Entry VisitRightShift(const CallNode* op) {
-    Entry a = VisitExpr(op->args[0]);
-    Entry b = VisitExpr(op->args[1]);
+    Entry a = VisitExpr(op->args[0].as_or_throw<PrimExpr>());
+    Entry b = VisitExpr(op->args[1].as_or_throw<PrimExpr>());
     return BinaryOpBoundary(a, b, InfAwareRightShift);
   }
 
   Entry VisitBitwiseAnd(const CallNode* op) {
-    Entry a = VisitExpr(op->args[0]);
-    Entry b = VisitExpr(op->args[1]);
+    Entry a = VisitExpr(op->args[0].as_or_throw<PrimExpr>());
+    Entry b = VisitExpr(op->args[1].as_or_throw<PrimExpr>());
     // handle positive index case.
     if (a.min_value >= 0 && b.min_value >= 0) {
       return MakeBound(0, std::min(a.max_value, b.max_value));
@@ -486,7 +527,7 @@ class ConstIntBoundAnalyzer::Impl
       if (a.min_value >= 0) {
         return MakeBound(0, a.max_value);
       }
-      return Everything(op->dtype);
+      return Everything(op->ty.as_or_throw<PrimType>());
     }
   }
 
@@ -503,10 +544,15 @@ class ConstIntBoundAnalyzer::Impl
     return frecover;
   }
 
+  void CopyFrom(const Impl& other) {
+    var_map_ = other.var_map_;
+    additional_info_ = other.additional_info_;
+  }
+
  private:
   friend class ConstIntBoundAnalyzer;
   // parent analyzer
-  Analyzer* parent_;
+  AnalyzerObj* parent_;
   // internal variable map
   std::unordered_map<Var, Entry> var_map_;
   // additional bound info
@@ -549,7 +595,7 @@ class ConstIntBoundAnalyzer::Impl
    * \return The result.
    */
   template <typename F>
-  static Entry HandleDivision(Entry a, Entry b, DataType dt, const F& op) {
+  static Entry HandleDivision(Entry a, Entry b, PrimType dt, const F& op) {
     // Here we have a / b.
     // The largest value of the division will be for the smallest (with
     // respect to the absolute value) value of b. If the range of b starts
@@ -557,7 +603,7 @@ class ConstIntBoundAnalyzer::Impl
     // be closer to 0, because BinaryOpBoundary only checks end-points of
     // the domain ranges.
     // If the range of b contains 0, then some infinity will be involved
-    if (b.min_value <= 0 && 0 <= b.max_value && dt.is_int()) {
+    if (b.min_value <= 0 && 0 <= b.max_value && dt.code() == DLDataTypeCode::kDLInt) {
       Entry b_neg = b.min_value < 0 ? MakeBound(b.min_value, -1) : Everything(dt);
       Entry b_pos = b.max_value > 0 ? MakeBound(1, b.max_value) : Everything(dt);
 
@@ -566,7 +612,7 @@ class ConstIntBoundAnalyzer::Impl
 
       return MakeBound(std::min(e_neg.min_value, e_pos.min_value),
                        std::max(e_neg.max_value, e_pos.max_value));
-    } else if (b.min_value == 0 && dt.is_uint()) {
+    } else if (b.min_value == 0 && dt.code() == DLDataTypeCode::kDLUInt) {
       // uints only have one sided bounds
       Entry assumed_b = MakeBound(1, b.max_value);
       return BinaryOpBoundary(a, assumed_b, op);
@@ -591,7 +637,7 @@ class ConstIntBoundAnalyzer::Impl
       return kNegInf;
     }
     if (y == kPosInf || y == kNegInf) return y;
-    if (WillOverflow<AddNode>(x, y, kNegInf, kPosInf)) {
+    if (WillOverflow<prim::AddNode>(x, y, kNegInf, kPosInf)) {
       if (x > 0) return kPosInf;
       return kNegInf;
     }
@@ -604,7 +650,7 @@ class ConstIntBoundAnalyzer::Impl
    * \return the result.
    */
   static int64_t InfAwareMul(int64_t x, int64_t y) {
-    if (!WillOverflow<MulNode>(x, y, kNegInf, kPosInf)) return x * y;
+    if (!WillOverflow<prim::MulNode>(x, y, kNegInf, kPosInf)) return x * y;
     if ((x > 0 && y > 0) || (x < 0 && y < 0)) return kPosInf;
     return kNegInf;
   }
@@ -727,16 +773,17 @@ class ConstIntBoundAnalyzer::Impl
    * \param dtype The data type.
    * \return Bound that represent everything dtype can represent.
    */
-  static Entry Everything(DataType dtype) {
-    if (!dtype.is_int() && !dtype.is_uint() && !dtype.is_bool()) {
+  static Entry Everything(PrimType dtype) {
+    if (dtype.code() != DLDataTypeCode::kDLInt && dtype.code() != DLDataTypeCode::kDLUInt &&
+        dtype.code() != DLDataTypeCode::kDLBool) {
       return MakeBound(kNegInf, kPosInf);
     }
-    if (dtype.is_bool()) {
+    if (dtype.code() == DLDataTypeCode::kDLBool) {
       return MakeBound(0, 1);
     }
     Entry ret;
-    int64_t vbits = dtype.bits() - static_cast<int>(dtype.is_int());
-    if (dtype.is_uint()) {
+    int64_t vbits = dtype.bits() - static_cast<int>(dtype.code() == DLDataTypeCode::kDLInt);
+    if (dtype.code() == DLDataTypeCode::kDLUInt) {
       ret.min_value = 0;
     } else {
       if (vbits >= 63) {
@@ -797,14 +844,16 @@ class ConstIntBoundAnalyzer::Impl
    * This expression is used as the implementation of
    * topi.math.ceil_log2, and can appear in iteration bounds.
    */
-  static ffi::Optional<PrimExpr> FindCeilLog2Arg(const CastNode* op) {
-    if (op->dtype.is_int()) {
+  static ffi::Optional<PrimExpr> FindCeilLog2Arg(const prim::CastNode* op) {
+    static const Op& ceil_op = Op::Get("tirx.ceil");
+    static const Op& log2_op = Op::Get("tirx.log2");
+    if (op->ty.as_or_throw<PrimType>().code() == DLDataTypeCode::kDLInt) {
       if (auto as_call = op->value.as<CallNode>()) {
-        if (as_call->op.same_as(Op::Get("tirx.ceil"))) {
-          PrimExpr ceil_arg = as_call->args[0];
+        if (as_call->op.same_as(ceil_op)) {
+          PrimExpr ceil_arg = as_call->args[0].as_or_throw<PrimExpr>();
           if (auto arg_call = ceil_arg.as<CallNode>()) {
-            if (arg_call->op.same_as(Op::Get("tirx.log2"))) {
-              PrimExpr log_arg = arg_call->args[0];
+            if (arg_call->op.same_as(log2_op)) {
+              PrimExpr log_arg = arg_call->args[0].as_or_throw<PrimExpr>();
               return log_arg;
             }
           }
@@ -858,9 +907,13 @@ std::function<void()> ConstIntBoundAnalyzer::EnterConstraint(const PrimExpr& con
   return impl_->EnterConstraint(constraint);
 }
 
-ConstIntBoundAnalyzer::ConstIntBoundAnalyzer(Analyzer* parent) : impl_(new Impl(parent)) {}
+ConstIntBoundAnalyzer::ConstIntBoundAnalyzer(AnalyzerObj* parent) : impl_(new Impl(parent)) {}
 
 ConstIntBoundAnalyzer::~ConstIntBoundAnalyzer() { delete impl_; }
+
+void ConstIntBoundAnalyzer::CopyFrom(const ConstIntBoundAnalyzer& other) {
+  impl_->CopyFrom(*other.impl_);
+}
 
 }  // namespace arith
 }  // namespace tvm

@@ -26,10 +26,11 @@ Doc PrintBlock(IRDocsifier d, tirx::SBlock block, AccessPath block_p,  //
                ffi::Optional<tirx::SBlockRealize> opt_realize,
                ffi::Optional<AccessPath> opt_realize_p) {
   With<TIRFrame> frame(d, block);
-  TVM_FFI_ICHECK_EQ(opt_realize.defined(), opt_realize_p.defined());
+  TVM_FFI_ICHECK_EQ(opt_realize.has_value(), opt_realize_p.has_value());
   const tirx::SBlockRealizeNode* realize =
-      opt_realize.defined() ? opt_realize.value().get() : nullptr;
+      opt_realize.has_value() ? opt_realize.value().get() : nullptr;
   AccessPath realize_p = *opt_realize_p;
+
   // Step 1. Handle block var and block bindings
   // Step 1.1. Obtain all loop var defined along path
   std::unordered_map<const tirx::VarNode*, tirx::For> loop_vars;
@@ -52,9 +53,9 @@ Doc PrintBlock(IRDocsifier d, tirx::SBlock block, AccessPath block_p,  //
       PrimExpr value = realize->iter_values[i];
       if (iter_var->iter_type == tirx::IterVarType::kDataPar ||
           iter_var->iter_type == tirx::IterVarType::kCommReduce) {
-        if (const auto* var = value.as<tirx::VarNode>()) {
-          if (loop_vars.count(var)) {
-            tirx::For for_loop = loop_vars.at(var);
+        if (auto var = value.as<tirx::PrimVar>()) {
+          if (loop_vars.count(var.value().get())) {
+            tirx::For for_loop = loop_vars.at(var.value().get());
             if (expr_equal(for_loop->min, iter_var->dom->min) &&
                 expr_equal(for_loop->extent, iter_var->dom->extent)) {
               remap_vars_indices.push_back(i);
@@ -107,9 +108,6 @@ Doc PrintBlock(IRDocsifier d, tirx::SBlock block, AccessPath block_p,  //
   auto print_remapped_iter_var = [&]() {
     if (remap_vars_indices.size()) {
       int m = remap_vars_indices.size();
-      if (!m) {
-        return;
-      }
       if (m == 1) {
         print_single_iter_var(remap_vars_indices[0]);
         remap_vars_indices.clear();
@@ -151,7 +149,9 @@ Doc PrintBlock(IRDocsifier d, tirx::SBlock block, AccessPath block_p,  //
 
   // Step 2. Handle block predicate
   if (realize) {
-    TVM_FFI_ICHECK(realize->predicate.defined() && realize->predicate->dtype.is_bool());
+    PrimType predicate_ty = realize->predicate.ty();
+    TVM_FFI_ICHECK(realize->predicate.defined() &&
+                   predicate_ty.MatchesCode(DLDataTypeCode::kDLBool));
     if (!tirx::is_one(realize->predicate)) {
       (*frame)->stmts.push_back(ExprStmtDoc(
           TIR(d, "where")
@@ -179,7 +179,7 @@ Doc PrintBlock(IRDocsifier d, tirx::SBlock block, AccessPath block_p,  //
   }
   // Step 5. Handle `alloc_buffer`
   for (int i = 0, n = block->alloc_buffers.size(); i < n; ++i) {
-    tirx::Buffer buffer = block->alloc_buffers[i];
+    tirx::BufferVar buffer = block->alloc_buffers[i];
     AccessPath buffer_p = block_p->Attr("alloc_buffers")->ArrayItem(i);
     IdDoc lhs = DefineBuffer(buffer, *frame, d);
     ExprDoc rhs = BufferDecl(buffer, "sblock_alloc_buffer", {}, buffer_p, *frame, d,
@@ -194,7 +194,7 @@ Doc PrintBlock(IRDocsifier d, tirx::SBlock block, AccessPath block_p,  //
     (*frame)->stmts.push_back(doc);
   }
   // Step 7. Handle init block
-  if (block->init.defined()) {
+  if (block->init.has_value()) {
     tirx::Stmt init = block->init.value();
     With<TIRFrame> init_frame(d, init);
     AsDocBody(init, block_p->Attr("init"), init_frame->get(), d);
@@ -233,6 +233,74 @@ TVM_STATIC_IR_FUNCTOR(IRDocsifier, vtable)
 
 TVM_REGISTER_SCRIPT_AS_REPR(tirx::SBlockNode, ReprPrintTIR);
 TVM_REGISTER_SCRIPT_AS_REPR(tirx::SBlockRealizeNode, ReprPrintTIR);
+
+TVM_STATIC_IR_FUNCTOR(IRDocsifier, vtable)
+    .set_dispatch<tirx::ScopeIdDefStmt>(
+        "", [](tirx::ScopeIdDefStmt stmt, AccessPath p, IRDocsifier d) -> Doc {
+          // Render as ``(var1, var2, ...) = T.cta_id([ext], preferred=[...])``
+          // (or the appropriate API name for the binding).
+          TVM_FFI_ICHECK(!d->frames.empty());
+          tirx::ScopeIdDef def = stmt->def;
+          AccessPath def_p = p->Attr("def");
+          ffi::Array<ExprDoc> lhs;
+          for (auto scope_id : def->def_ids) {
+            lhs.push_back(DefineVar(scope_id, d->frames.back(), d));
+          }
+          ffi::Array<ExprDoc> rhs_args;
+          if (def->scope != tirx::ScopeBinding::kClusterCtaPair && def->extents.has_value()) {
+            rhs_args.push_back(d->AsDoc<ExprDoc>(def->extents.value(), def_p->Attr("extents")));
+          }
+          ffi::Array<ffi::String> kwarg_keys;
+          ffi::Array<ExprDoc> kwarg_vals;
+          if (def->preferred_extents.has_value()) {
+            kwarg_keys.push_back("preferred");
+            kwarg_vals.push_back(d->AsDoc<ExprDoc>(def->preferred_extents.value(),
+                                                   def_p->Attr("preferred_extents")));
+          }
+          // The scope-id dtype is independent of the extents, so it has to be printed
+          // explicitly whenever it is not the int32 default in order to round-trip.
+          if (!def->def_ids.empty()) {
+            PrimType scope_id_ty = def->def_ids[0].ty();
+            for (auto scope_id : def->def_ids) {
+              TVM_FFI_ICHECK(scope_id.ty() == scope_id_ty)
+                  << "mixed scope-id dtypes are unsupported, got " << scope_id_ty << " and "
+                  << scope_id.ty();
+            }
+            if (scope_id_ty != PrimType::Int(32)) {
+              kwarg_keys.push_back("dtype");
+              kwarg_vals.push_back(
+                  LiteralDoc::Str(DType2Str(scope_id_ty->dtype), def_p->Attr("def_ids")));
+            }
+          }
+          ExprDoc rhs = TIR(d, ScopeIdApiName(def->scope))->Call(rhs_args, kwarg_keys, kwarg_vals);
+          return AssignDoc(TupleDoc(lhs), rhs, std::nullopt);
+        });
+
+TVM_SCRIPT_REPR(tirx::ScopeIdDefStmtNode, ReprPrintTIR);
+
+TVM_STATIC_IR_FUNCTOR(IRDocsifier, vtable)
+    .set_dispatch<tirx::ExecScope>(
+        "", [](tirx::ExecScope exec_scope, AccessPath p, IRDocsifier d) -> Doc {
+          Doc doc =
+              TIR(d, "ExecScope")->Call({LiteralDoc::Str(exec_scope->name(), p->Attr("name"))});
+          return doc;
+        });
+TVM_SCRIPT_REPR(tirx::ExecScopeNode, ReprPrintTIR);
+
+TVM_STATIC_IR_FUNCTOR(IRDocsifier, vtable)
+    .set_dispatch<tirx::ScopeIdDef>(
+        "", [](tirx::ScopeIdDef def, AccessPath p, IRDocsifier d) -> Doc {
+          auto [parent, cur] = tirx::ScopeBindingToStringPair(def->scope);
+          ExprDoc extents_doc = def->extents.has_value()
+                                    ? d->AsDoc<ExprDoc>(def->extents.value(), p->Attr("extents"))
+                                    : LiteralDoc::None(p->Attr("extents"));
+          Doc doc = TIR(d, "ScopeIdDef")
+                        ->Call({d->AsDoc<ExprDoc>(def->def_ids, p->Attr("def_ids")), extents_doc,
+                                LiteralDoc::Str(parent, p->Attr("parent")),
+                                LiteralDoc::Str(cur, p->Attr("cur"))});
+          return doc;
+        });
+TVM_SCRIPT_REPR(tirx::ScopeIdDefNode, ReprPrintTIR);
 
 }  // namespace printer
 }  // namespace script

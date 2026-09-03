@@ -33,17 +33,33 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 
-void StorageAccessVisitor::VisitExpr_(const BufferLoadNode* op) {
-  Var buf = op->buffer->data;
-  StorageScope scope = GetScope(buf);
+namespace {
+
+ffi::Optional<Var> GetBufferDataVar(const ffi::Any& data) {
+  if (auto var = data.as<Var>()) {
+    return var;
+  }
+  if (const auto* call = data.as<CallNode>();
+      call && call->op.same_as(tirx::builtin::buffer_data()) && call->args.size() == 1) {
+    return call->args[0].as<Var>();
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+void StorageAccessVisitor::VisitExpr_(const TensorLoadNode* op) {
+  Var buf = ResolveBuffer(op->source.as_or_throw<tvm::tirx::BufferVar>().var());
+  StorageScope scope = StorageScope::Create(op->source.as_or_throw<tvm::tirx::BufferVar>().scope());
   if (Enabled(buf.get(), scope)) {
     TVM_FFI_ICHECK(allow_append_) << op << " " << scope.to_string();
     AccessEntry e;
     e.threads = env_threads();
     e.buffer = buf;
-    e.dtype = op->dtype.element_of();
+    e.dtype = op->ty.as_or_throw<PrimType>().WithLanes(1);
     for (const auto& index : op->indices) {
       e.touched.push_back(arith::IntSet::Vector(index));
     }
@@ -60,13 +76,13 @@ void StorageAccessVisitor::VisitStmt_(const BufferStoreNode* op) {
   TVM_FFI_ICHECK_EQ(curr_stmt_.access.size(), 0U);
   curr_stmt_.stmt = op;
 
-  Var buf = op->buffer->data;
-  StorageScope scope = GetScope(buf);
+  Var buf = ResolveBuffer(op->buffer.var());
+  StorageScope scope = StorageScope::Create(op->buffer.scope());
   if (Enabled(buf.get(), scope)) {
     AccessEntry e;
     e.threads = env_threads();
     e.buffer = buf;
-    e.dtype = op->value.dtype().element_of();
+    e.dtype = op->value.ty().WithLanes(1);
     for (const auto& index : op->indices) {
       e.touched.push_back(arith::IntSet::Vector(index));
     }
@@ -81,6 +97,13 @@ void StorageAccessVisitor::VisitStmt_(const BufferStoreNode* op) {
   // clear access entry.
   curr_stmt_.access.clear();
   allow_append_ = false;
+}
+
+void StorageAccessVisitor::VisitStmt_(const DeclBufferNode* op) {
+  if (auto source = GetBufferDataVar(op->data)) {
+    buffer_aliases_.insert_or_assign(op->buffer.get(), ResolveBuffer(source.value()));
+  }
+  StmtExprVisitor::VisitStmt_(op);
 }
 
 void StorageAccessVisitor::VisitStmt_(const EvaluateNode* op) {
@@ -111,7 +134,10 @@ void StorageAccessVisitor::VisitStmt_(const BindNode* op) {
 void StorageAccessVisitor::VisitStmt_(const AttrStmtNode* op) {
   if (op->attr_key == s_tir::attr::double_buffer_write) {
     TVM_FFI_ICHECK(double_buffer_write_ == nullptr);
-    double_buffer_write_ = op->node.as<VarNode>();
+    auto buffer = GetBufferDataVar(op->node);
+    TVM_FFI_ICHECK(buffer.has_value())
+        << "Expected a buffer data expression for double-buffer writes, but received " << op->node;
+    double_buffer_write_ = ResolveBuffer(buffer.value()).get();
     scope_.push_back(std::vector<StmtEntry>());
     StmtExprVisitor::VisitStmt_(op);
     StmtEntry s;
@@ -128,7 +154,7 @@ void StorageAccessVisitor::VisitStmt_(const AttrStmtNode* op) {
     }
     double_buffer_write_ = nullptr;
   } else if (op->attr_key == tirx::attr::thread_extent) {
-    IterVar iv = Downcast<IterVar>(op->node);
+    IterVar iv = op->node.as_or_throw<IterVar>();
     env_threads_.push_back(iv);
     if (!in_device_env_) {
       in_device_env_ = true;
@@ -183,7 +209,7 @@ bool IsThreadInvariant(const PrimExpr& cond) {
   if (auto call = cond.as<CallNode>()) {
     if (auto opt_call_op = call->op.as<Op>()) {
       auto call_op = opt_call_op.value();
-      if (call_op.same_as(builtin::tvm_thread_invariant())) {
+      if (call_op.same_as(tirx::builtin::tvm_thread_invariant())) {
         return true;
       }
     }
@@ -235,24 +261,63 @@ void StorageAccessVisitor::VisitStmt_(const WhileNode* op) {
 }
 
 void StorageAccessVisitor::VisitExpr_(const CallNode* op) {
-  if (op->op.same_as(builtin::address_of())) {
-    const BufferLoadNode* load = op->args[0].as<BufferLoadNode>();
-    StmtExprVisitor::VisitExpr_(load);
-  } else if (op->op.same_as(builtin::tvm_access_ptr())) {
+  Call call = ffi::GetRef<Call>(op);
+  if (op->op.same_as(tirx::builtin::masked_load()) ||
+      op->op.same_as(tirx::builtin::masked_store())) {
+    bool is_load = op->op.same_as(tirx::builtin::masked_load());
+    BufferVar buffer(op->args[0].as_or_throw<Var>());
+    PrimType value_dtype =
+        is_load ? op->ty.as_or_throw<PrimType>() : op->args[1].as_or_throw<PrimExpr>().ty();
+    Var buf = ResolveBuffer(buffer.var());
+    StorageScope scope = StorageScope::Create(buffer.scope());
+    if (Enabled(buf.get(), scope)) {
+      TVM_FFI_ICHECK(allow_append_) << call << " " << scope.to_string();
+      AccessEntry e;
+      e.threads = env_threads();
+      e.buffer = buf;
+      e.dtype = value_dtype.WithLanes(1);
+      for (size_t i = is_load ? 1 : 2; i + 1 < op->args.size(); ++i) {
+        e.touched.push_back(arith::IntSet::Vector(op->args[i].as_or_throw<PrimExpr>()));
+      }
+      e.type = is_load ? kRead : kWrite;
+      e.scope = scope;
+      curr_stmt_.access.emplace_back(std::move(e));
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  } else if (op->op.same_as(tirx::builtin::address_of())) {
+    if (const auto* load = op->args[0].as<TensorLoadNode>()) {
+      // Taking an address does not read the buffer value.  Visit only the
+      // load's children so index expressions still contribute accesses.
+      StmtExprVisitor::VisitExpr_(load);
+    } else {
+      // address_of also accepts scalar variables (e.g. tcgen registers).
+      // Recurse without assuming the argument is a BufferLoad.
+      StmtExprVisitor::VisitExpr_(op);
+    }
+  } else if (op->op.same_as(tirx::builtin::tvm_access_ptr())) {
     TVM_FFI_ICHECK_EQ(op->args.size(), 5U);
-    DataType dtype = op->args[0].dtype();
-    const VarNode* buffer = op->args[1].as<VarNode>();
-    PrimExpr offset = op->args[2];
-    PrimExpr extent = op->args[3];
+    PrimType dtype = op->args[0].as_or_throw<PrimExpr>().ty();
+    auto buffer_var = GetBufferDataVar(op->args[1]);
+    if (!buffer_var.has_value()) {
+      // args[1] is not a raw Var — e.g. a nested tvm_access_ptr or some
+      // other PrimExpr. Recurse into sub-exprs so any inner buffer var
+      // refs still get visited, but don't try to record an access entry
+      // here (GetScope on a null Var would dereference a null pointer).
+      StmtExprVisitor::VisitExpr_(op);
+      return;
+    }
+    Var buffer = ResolveBuffer(buffer_var.value());
+    PrimExpr offset = op->args[2].as_or_throw<PrimExpr>();
+    PrimExpr extent = op->args[3].as_or_throw<PrimExpr>();
     const IntImmNode* flag = op->args[4].as<IntImmNode>();
-    StorageScope scope = GetScope(ffi::GetRef<Var>(buffer));
+    StorageScope scope = GetScope(buffer_var.value());
     // The buffer scope.
-    if (Enabled(buffer, scope)) {
+    if (Enabled(buffer.get(), scope)) {
       TVM_FFI_ICHECK(allow_append_);
       AccessEntry e;
       e.threads = env_threads();
       e.dtype = dtype;
-      e.buffer = Downcast<Var>(op->args[1]);
+      e.buffer = buffer;
       e.touched = {arith::IntSet::FromRange(Range::FromMinExtent(offset, extent))};
       e.scope = scope;
       if (flag->value & 1) {
@@ -265,7 +330,7 @@ void StorageAccessVisitor::VisitExpr_(const CallNode* op) {
       }
     }
     StmtExprVisitor::VisitExpr_(op);
-  } else if (op->op.same_as(builtin::tvm_storage_sync())) {
+  } else if (op->op.same_as(tirx::builtin::tvm_storage_sync())) {
     TVM_FFI_ICHECK(allow_append_);
     const std::string& s = op->args[0].as<StringImmNode>()->value;
     if (s != "warp") {
@@ -282,10 +347,18 @@ void StorageAccessVisitor::VisitExpr_(const CallNode* op) {
 }
 
 StorageScope StorageAccessVisitor::GetScope(Var buffer_var) const {
-  if (buffer_var->type_annotation.as<PointerTypeNode>()) {
+  if (auto buffer_type = buffer_var->ty.as<BufferType>()) {
+    return StorageScope::Create(buffer_type.value()->storage_scope);
+  }
+  if (buffer_var->ty.as<PointerTypeNode>()) {
     return StorageScope::Create(GetPtrStorageScope(buffer_var));
   }
   return StorageScope();  // global by default
+}
+
+Var StorageAccessVisitor::ResolveBuffer(Var buffer_var) const {
+  auto it = buffer_aliases_.find(buffer_var.get());
+  return it == buffer_aliases_.end() ? buffer_var : it->second;
 }
 
 }  // namespace s_tir

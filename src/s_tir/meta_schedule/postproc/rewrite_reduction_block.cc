@@ -23,6 +23,7 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 
 /*! \brief The visitor that finds all the reduction block to be decomposed */
@@ -55,7 +56,7 @@ struct ReductionBlockFinder : private StmtVisitor {
   }
 
   void VisitStmt_(const SBlockRealizeNode* realize) final {
-    if (realize->block->init.defined() && AllReductionIterVarAreUnbound(realize)) {
+    if (realize->block->init.has_value() && AllReductionIterVarAreUnbound(realize)) {
       results_.push_back(realize->block.get());
     }
     StmtVisitor::VisitStmt_(realize);
@@ -109,6 +110,7 @@ int FindDecomposePoint(const StmtSRef& block_sref) {
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 namespace meta_schedule {
 
 /*! \brief Rewrite reduction block by moving the init block out */

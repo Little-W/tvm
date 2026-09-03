@@ -28,8 +28,8 @@
 
 #include <tvm/ffi/extra/structural_hash.h>
 #include <tvm/ffi/string.h>
+#include <tvm/ir/prim/expr.h>
 #include <tvm/tirx/analysis.h>  // For the ExprDeepEqual analysis
-#include <tvm/tirx/expr.h>
 #include <tvm/tirx/expr_functor.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>  // For the class StmtExprVisitor
@@ -91,7 +91,7 @@ class ComputationsDoneBy : public StmtExprVisitor {
   ComputationsDoneBy(std::function<bool(const PrimExpr&)> is_eligible_computation,
                      std::function<bool(const PrimExpr&)> can_contain_computations);
 
-  void VisitExpr(const PrimExpr& expr) override;
+  void VisitExpr(const Expr& expr) override;
   void VisitStmt(const Stmt& stmt) override;
 
   void VisitStmt_(const IfThenElseNode* op) override;
@@ -134,7 +134,7 @@ class DirectSubexpr : public ExprVisitor {
   DirectSubexpr(std::function<bool(const PrimExpr&)> is_eligible_computation,
                 std::function<bool(const PrimExpr&)> can_contain_computations);
 
-  void VisitExpr(const PrimExpr& expr) override;
+  void VisitExpr(const Expr& expr) override;
 
  private:
   // The predicate used for knowing which computations are eligible

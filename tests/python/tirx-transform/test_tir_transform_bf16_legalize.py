@@ -47,7 +47,7 @@ def test_bf16_simple_store_will_legalize():
     def get_before():
         @tvm.script.ir_module
         class Before:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(
                 Aptr: T.handle("bfloat16", storage_scope="shared"),
                 Cptr: T.handle("bfloat16"),
@@ -65,7 +65,7 @@ def test_bf16_simple_store_will_legalize():
     def after_compute_legalize():
         @tvm.script.ir_module
         class After:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(
                 Aptr: T.handle("bfloat16", storage_scope="shared"),
                 Cptr: T.handle("bfloat16"),
@@ -83,7 +83,7 @@ def test_bf16_simple_store_will_legalize():
     def after_storage_legalize():
         @tvm.script.ir_module
         class After:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(
                 Aptr: T.handle("uint16", storage_scope="shared"),
                 Cptr: T.handle("uint16"),
@@ -106,11 +106,91 @@ def test_bf16_simple_store_will_legalize():
     tvm.ir.assert_structural_equal(after_storage, BindTarget(target)(after_storage_legalize()))
 
 
+def test_bf16_masked_load_store_will_legalize():
+    def get_before():
+        @tvm.script.ir_module
+        class Before:
+            @T.prim_func(s_tir=True)
+            def main(Aptr: T.handle("bfloat16"), Cptr: T.handle("bfloat16")):
+                T.func_attr({"global_symbol": "main"})
+                A = T.decl_buffer((16,), "bfloat16", data=Aptr)
+                B = T.decl_buffer((16,), "bfloat16")
+                C = T.decl_buffer((16,), "bfloat16", data=Cptr)
+                mask = T.Broadcast(T.bool(True), 4)
+                T.evaluate(
+                    T.call_intrin(
+                        "void",
+                        "tirx.masked_store",
+                        B,
+                        T.call_intrin("bfloat16x4", "tirx.masked_load", A, T.Ramp(0, 1, 4), mask),
+                        T.Ramp(0, 1, 4),
+                        mask,
+                    )
+                )
+                T.evaluate(
+                    T.call_intrin(
+                        "void",
+                        "tirx.masked_store",
+                        C,
+                        T.call_intrin("bfloat16x4", "tirx.masked_load", B, T.Ramp(0, 1, 4), mask),
+                        T.Ramp(0, 1, 4),
+                        mask,
+                    )
+                )
+
+        return Before
+
+    target = Target("nvidia/geforce-rtx-2080-ti")
+    before = BindTarget(target)(get_before())
+    after_compute = tvm.tirx.transform.BF16ComputeLegalize()(before)
+    after_storage = tvm.tirx.transform.BF16StorageLegalize()(after_compute)
+
+    def collect(mod):
+        nodes = []
+        tvm.tirx.stmt_functor.post_order_visit(mod["main"].body, nodes.append)
+        buffers = {
+            node.buffer.name: str(node.buffer.dtype)
+            for node in nodes
+            if isinstance(node, tvm.tirx.DeclBuffer | tvm.tirx.AllocBuffer)
+        }
+        masked_loads = [
+            node
+            for node in nodes
+            if isinstance(node, tvm.ir.Call) and node.op.name == "tirx.masked_load"
+        ]
+        masked_stores = [
+            node
+            for node in nodes
+            if isinstance(node, tvm.ir.Call) and node.op.name == "tirx.masked_store"
+        ]
+        return buffers, masked_loads, masked_stores
+
+    compute_buffers, compute_loads, compute_stores = collect(after_compute)
+    assert compute_buffers == {"A": "bfloat16", "B": "float32", "C": "bfloat16", "mask": "boolx4"}
+    assert sorted(str(load.ty) for load in compute_loads) == ["bfloat16x4", "float32x4"]
+    assert sorted(str(store.args[1].ty) for store in compute_stores) == [
+        "bfloat16x4",
+        "float32x4",
+    ]
+
+    storage_buffers, storage_loads, storage_stores = collect(after_storage)
+    assert storage_buffers == {"A": "uint16", "B": "float32", "C": "uint16", "mask": "boolx4"}
+    assert sorted(str(load.ty) for load in storage_loads) == [
+        "float32x4",
+        "float32x4",
+        "uint16x4",
+    ]
+    assert sorted(str(store.args[1].ty) for store in storage_stores) == [
+        "float32x4",
+        "uint16x4",
+    ]
+
+
 def test_bf16_storage_compute_scope_will_legalize():
     def get_before():
         @tvm.script.ir_module
         class Before:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(
                 Aptr: T.handle("bfloat16", storage_scope="shared"),
                 Bptr: T.handle("bfloat16", storage_scope="local"),
@@ -130,7 +210,7 @@ def test_bf16_storage_compute_scope_will_legalize():
     def after_compute_legalize():
         @tvm.script.ir_module
         class After:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(
                 Aptr: T.handle("bfloat16", storage_scope="shared"),
                 Bptr: T.handle("bfloat16", storage_scope="local"),
@@ -150,7 +230,7 @@ def test_bf16_storage_compute_scope_will_legalize():
     def after_storage_legalize():
         @tvm.script.ir_module
         class After:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(
                 Aptr: T.handle("uint16", storage_scope="shared"),
                 Bptr: T.handle("uint16", storage_scope="local"),
@@ -179,7 +259,7 @@ def test_bf16_storage_compute_scope_wont_legalize():
     def get_before():
         @tvm.script.ir_module
         class Before:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(
                 Aptr: T.handle("bfloat16", storage_scope="shared"),
                 Bptr: T.handle("bfloat16", storage_scope="local"),
@@ -199,7 +279,7 @@ def test_bf16_storage_compute_scope_wont_legalize():
     def after_compute_legalize():
         @tvm.script.ir_module
         class After:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(
                 Aptr: T.handle("bfloat16", storage_scope="shared"),
                 Bptr: T.handle("bfloat16", storage_scope="local"),
@@ -219,7 +299,7 @@ def test_bf16_storage_compute_scope_wont_legalize():
     def after_storage_legalize():
         @tvm.script.ir_module
         class After:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(
                 Aptr: T.handle("bfloat16", storage_scope="shared"),
                 Bptr: T.handle("bfloat16", storage_scope="local"),
@@ -248,7 +328,7 @@ def test_bf16_reduce_will_legalize():
     def get_before():
         @tvm.script.ir_module
         class Before:
-            @T.prim_func(private=True)
+            @T.prim_func(private=True, s_tir=True)
             def main(
                 Aptr: T.handle("bfloat16", storage_scope="shared"),
             ):
@@ -262,7 +342,7 @@ def test_bf16_reduce_will_legalize():
                     with T.attr(
                         T.comm_reducer(lambda x, y: x + y, [T.bfloat16(0)]),
                         "reduce_scope",
-                        T.reinterpret("handle", T.uint64(0)),
+                        T.int32(0),
                     ):
                         T.tvm_thread_allreduce(
                             T.uint32(1),
@@ -277,7 +357,7 @@ def test_bf16_reduce_will_legalize():
     def after_compute_legalize():
         @tvm.script.ir_module
         class After:
-            @T.prim_func(private=True)
+            @T.prim_func(private=True, s_tir=True)
             def main(
                 Aptr: T.handle("bfloat16", storage_scope="shared"),
             ):
@@ -291,7 +371,7 @@ def test_bf16_reduce_will_legalize():
                     with T.attr(
                         T.comm_reducer(lambda x, y: x + y, [T.float32(0)]),
                         "reduce_scope",
-                        T.reinterpret("handle", T.uint64(0)),
+                        T.int32(0),
                     ):
                         T.tvm_thread_allreduce(
                             T.uint32(1),
@@ -312,11 +392,11 @@ def test_bf16_reduce_will_legalize():
     def after_storage_legalize():
         @tvm.script.ir_module
         class After:
-            @T.prim_func(private=True)
+            @T.prim_func(private=True, s_tir=True)
             def main(
                 Aptr: T.handle("uint16", storage_scope="shared"),
             ):
-                A_flat_1 = T.decl_buffer(4096, "uint16", data=Aptr)
+                A_flat = T.decl_buffer(4096, "uint16", data=Aptr)
 
                 for i in range(128):
                     threadIdx_x = T.launch_thread("threadIdx.x", 32)
@@ -326,14 +406,14 @@ def test_bf16_reduce_will_legalize():
                     with T.attr(
                         T.comm_reducer(lambda x, y: x + y, [T.float32(0)]),
                         "reduce_scope",
-                        T.reinterpret("handle", T.uint64(0)),
+                        T.int32(0),
                     ):
                         T.tvm_thread_allreduce(
                             T.uint32(1),
                             T.reinterpret(
                                 "float32",
                                 T.shift_left(
-                                    T.Cast("uint32", T.reinterpret("uint16", A_flat_1[0])),
+                                    T.Cast("uint32", T.reinterpret("uint16", A_flat[0])),
                                     T.uint32(16),
                                 ),
                             ),
@@ -356,7 +436,7 @@ def test_bf16_reduce_wont_legalize():
     def get_before():
         @tvm.script.ir_module
         class Before:
-            @T.prim_func(private=True)
+            @T.prim_func(private=True, s_tir=True)
             def main(
                 Aptr: T.handle("bfloat16", storage_scope="shared"),
             ):
@@ -370,7 +450,7 @@ def test_bf16_reduce_wont_legalize():
                     with T.attr(
                         T.comm_reducer(lambda x, y: x + y, [T.bfloat16(0)]),
                         "reduce_scope",
-                        T.reinterpret("handle", T.uint64(0)),
+                        T.int32(0),
                     ):
                         T.tvm_thread_allreduce(
                             T.uint32(1),
@@ -385,7 +465,7 @@ def test_bf16_reduce_wont_legalize():
     def after_compute_legalize():
         @tvm.script.ir_module
         class After:
-            @T.prim_func(private=True)
+            @T.prim_func(private=True, s_tir=True)
             def main(
                 Aptr: T.handle("bfloat16", storage_scope="shared"),
             ):
@@ -399,7 +479,7 @@ def test_bf16_reduce_wont_legalize():
                     with T.attr(
                         T.comm_reducer(lambda x, y: x + y, [T.bfloat16(0)]),
                         "reduce_scope",
-                        T.reinterpret("handle", T.uint64(0)),
+                        T.int32(0),
                     ):
                         T.tvm_thread_allreduce(
                             T.uint32(1),
@@ -414,7 +494,7 @@ def test_bf16_reduce_wont_legalize():
     def after_storage_legalize():
         @tvm.script.ir_module
         class After:
-            @T.prim_func(private=True)
+            @T.prim_func(private=True, s_tir=True)
             def main(
                 Aptr: T.handle("bfloat16", storage_scope="shared"),
             ):
@@ -428,7 +508,7 @@ def test_bf16_reduce_wont_legalize():
                     with T.attr(
                         T.comm_reducer(lambda x, y: x + y, [T.bfloat16(0)]),
                         "reduce_scope",
-                        T.reinterpret("handle", T.uint64(0)),
+                        T.int32(0),
                     ):
                         T.tvm_thread_allreduce(
                             T.uint32(1),

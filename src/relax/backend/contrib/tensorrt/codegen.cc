@@ -24,10 +24,17 @@
 #include <tvm/ffi/cast.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/module.h>
+#include <tvm/ir/op.h>
 #include <tvm/ir/transform.h>
+#include <tvm/relax/analysis.h>
+#include <tvm/relax/attrs/manipulate.h>
 #include <tvm/relax/attrs/nn.h>
+#include <tvm/relax/attrs/statistical.h>
+#include <tvm/relax/expr.h>
 #include <tvm/relax/type.h>
+#include <tvm/relax/utils.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/tirx/index_map.h>
 
 #include <memory>
 #include <string>
@@ -46,8 +53,8 @@ namespace relax {
 namespace contrib {
 
 /*! \brief Attributes to store the compiler options for TensorRT. */
-struct TensorRTCompilerConfigNode : public AttrsNodeReflAdapter<TensorRTCompilerConfigNode> {
-  ffi::Array<Integer> tensorrt_version;
+struct TensorRTCompilerConfigNode : public ffi::Object {
+  ffi::Array<int64_t> tensorrt_version;
   bool use_implicit_batch;
   size_t max_workspace_size;
   bool remove_no_mac_subgraphs;
@@ -59,9 +66,10 @@ struct TensorRTCompilerConfigNode : public AttrsNodeReflAdapter<TensorRTCompiler
     refl::ObjectDef<TensorRTCompilerConfigNode>()
         .def_ro("tensorrt_version", &TensorRTCompilerConfigNode::tensorrt_version,
                 "TensorRT version as (major, minor, patch).",
-                refl::DefaultValue(ffi::Array<Integer>({6, 0, 1})))
+                refl::DefaultValue(ffi::Array<int64_t>({6, 0, 1})))
         .def_ro("use_implicit_batch", &TensorRTCompilerConfigNode::use_implicit_batch,
-                "Use implicit batch", refl::DefaultValue(true))
+                "Use implicit batch (removed in TensorRT 10; networks are always explicit-batch)",
+                refl::DefaultValue(false))
         .def_ro("max_workspace_size", &TensorRTCompilerConfigNode::max_workspace_size,
                 "Max workspace size", refl::DefaultValue(size_t(1) << 30))
         .def_ro("remove_no_mac_subgraphs", &TensorRTCompilerConfigNode::remove_no_mac_subgraphs,
@@ -72,12 +80,12 @@ struct TensorRTCompilerConfigNode : public AttrsNodeReflAdapter<TensorRTCompiler
                 refl::DefaultValue(false));
   }
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("relax.ext.attrs.TensorRTCompilerConfig",
-                                    TensorRTCompilerConfigNode, BaseAttrsNode);
+                                    TensorRTCompilerConfigNode, ffi::Object);
 };
 
-class TensorRTCompilerConfig : public Attrs {
+class TensorRTCompilerConfig : public ffi::ObjectRef {
  public:
-  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(TensorRTCompilerConfig, Attrs,
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(TensorRTCompilerConfig, ffi::ObjectRef,
                                                 TensorRTCompilerConfigNode);
 };
 
@@ -91,18 +99,13 @@ using JSONGraphObjectPtr = backend::contrib::JSONGraphObjectPtr;
 using OpAttrExtractor = backend::contrib::OpAttrExtractor;
 using JSONSerializer = backend::contrib::JSONSerializer;
 
-class TensorRTJSONSerializer;
-
 /*!
- * \brief Collect the constants and attributes from all operator calls in the body
- * of a "Composite" function.
+ * \brief Collect the primitive operator call and its attributes from a "Composite" function.
  */
 class CollectFromCompositeFunctionBody : public ExprVisitor {
  public:
-  explicit CollectFromCompositeFunctionBody(TensorRTJSONSerializer* serializer)
-      : serializer_(serializer), node_(std::make_shared<JSONGraphNode>()) {}
+  CollectFromCompositeFunctionBody() : node_(std::make_shared<JSONGraphNode>()) {}
 
-  void VisitExpr_(const ConstantNode* constant_node) final;
   void VisitExpr_(const CallNode* call_node) final;
 
   void SetGenericAttributes(const CallNode* call_node) {
@@ -111,9 +114,103 @@ class CollectFromCompositeFunctionBody : public ExprVisitor {
     extractor.Extract(const_cast<ffi::Object*>(attr_obj));
   }
 
-  TensorRTJSONSerializer* serializer_;
-  /*! \brief Accumulated translated arguments. */
-  std::vector<JSONGraphNodeEntry> args_;
+  // Serialize an op's non-tensor arguments (scalars/shapes) as "arg_<name>" attributes; the "arg_"
+  // prefix avoids JSONGraphNode's reserved "shape"/"dtype".
+  void SetArgumentAttributes(const CallNode* call_node) {
+    const auto* op_node = call_node->op.as<OpNode>();
+    if (op_node == nullptr) return;
+    const ffi::Array<ArgumentInfo>& arg_infos = op_node->arguments;
+    for (size_t i = 0; i < call_node->args.size() && i < arg_infos.size(); ++i) {
+      const Expr& arg = call_node->args[i];
+      const std::string key = "arg_" + std::string(arg_infos[i]->name);
+      if (auto prim_value = arg.as<PrimExpr>()) {
+        PrimExpr value = prim_value.value();
+        if (const auto* imm = value.as<IntImmNode>()) {
+          node_->SetAttr(key, static_cast<int64_t>(imm->value));
+        } else if (const auto* fimm = value.as<FloatImmNode>()) {
+          node_->SetAttr(key, static_cast<double>(fimm->value));
+        }
+      } else if (const auto* shape_expr = arg.as<ShapeExprNode>()) {
+        SetIntArrayAttr(key, shape_expr->values);
+      }
+    }
+  }
+
+  // Relax reduce axis is optional; materialize the all-axes default (it otherwise serializes as
+  // "").
+  void MaybeFillReduceAxes(const CallNode* call_node) {
+    const auto* attrs = call_node->attrs.as<StatisticalAttrs>();
+    if (attrs == nullptr || attrs->axis.has_value()) return;
+    const auto* tensor_ty = GetType(call_node->args[0]).as<TensorTypeNode>();
+    if (tensor_ty == nullptr || !tensor_ty->shape.has_value()) return;
+    const auto* shape = tensor_ty->shape.value().as<ShapeExprNode>();
+    if (shape == nullptr) return;
+    ffi::Array<int64_t> all_axes;
+    for (size_t i = 0; i < shape->values.size(); ++i) all_axes.push_back(static_cast<int64_t>(i));
+    node_->SetAttr("axis", std::move(all_axes));
+  }
+
+  // strided_slice's axes/begin/end/strides are tuple args the op does not name; serialize by
+  // position.
+  void SetStridedSliceArguments(const CallNode* call_node) {
+    const auto* op_node = call_node->op.as<OpNode>();
+    if (op_node == nullptr || op_node->name != "relax.strided_slice") return;
+    static constexpr const char* kNames[] = {"arg_axes", "arg_begin", "arg_end", "arg_strides"};
+    for (size_t i = 1; i < call_node->args.size() && i <= 4; ++i) {
+      const auto* tuple = call_node->args[i].as<TupleNode>();
+      if (tuple == nullptr) continue;
+      ffi::Array<PrimExpr> values;
+      for (const Expr& field : tuple->fields) {
+        if (auto prim_value = field.as<PrimExpr>()) {
+          values.push_back(prim_value.value());
+        }
+      }
+      if (values.size() == tuple->fields.size()) SetIntArrayAttr(kNames[i - 1], values);
+    }
+  }
+
+  // Serialize static integer PrimExprs as an int64 array attribute (skips non-constant entries).
+  void SetIntArrayAttr(const std::string& key, const ffi::Array<PrimExpr>& exprs) {
+    ffi::Array<int64_t> values;
+    for (const PrimExpr& expr : exprs) {
+      const auto* imm = expr.as<IntImmNode>();
+      if (imm == nullptr) return;
+      values.push_back(imm->value);
+    }
+    node_->SetAttr(key, std::move(values));
+  }
+
+  // layout_transform's IndexMap is not generically serializable; emit a pure permutation as
+  // "arg_axes". Returns true for layout_transform (so generic extraction is skipped for it).
+  bool TrySetLayoutTransformAttributes(const CallNode* call_node) {
+    const auto* op_node = call_node->op.as<OpNode>();
+    if (op_node == nullptr || op_node->name != "relax.layout_transform") return false;
+    const auto* attrs = call_node->attrs.as<LayoutTransformAttrs>();
+    if (attrs == nullptr) return true;
+    auto index_map = attrs->index_map;
+    const auto& initial = index_map->initial_indices;
+    const auto& final_indices = index_map->final_indices;
+    if (initial.size() != final_indices.size()) return true;
+    ffi::Array<int64_t> permutation;
+    for (const PrimExpr& expr : final_indices) {
+      auto var = expr.as<tirx::PrimVar>();
+      if (!var.has_value()) return true;
+      int64_t pos = -1;
+      for (size_t j = 0; j < initial.size(); ++j) {
+        if (initial[j].get() == var.value().get()) {
+          pos = static_cast<int64_t>(j);
+          break;
+        }
+      }
+      if (pos < 0) return true;
+      permutation.push_back(pos);
+    }
+    node_->SetAttr("arg_axes", std::move(permutation));
+    return true;
+  }
+
+  /*! \brief The primitive operator call in the composite function. */
+  const CallNode* operator_call_{nullptr};
   /*!
    * \brief Temporary node into which we'll accumulate attributes. Ideally this would be the
    * final JSONGraphNode however we don't yet know how many inputs that will have.
@@ -138,26 +235,43 @@ class TensorRTJSONSerializer : public JSONSerializer {
     // The call must be to an inline "Composite" function
     const auto* fn_var = call_node->op.as<VarNode>();
     TVM_FFI_ICHECK(fn_var);
-    const auto fn = Downcast<Function>(bindings_[ffi::GetRef<Var>(fn_var)]);
+    const auto fn = bindings_[ffi::GetRef<Var>(fn_var)].as_or_throw<Function>();
 
     auto opt_composite = fn->GetAttr<ffi::String>(attr::kComposite);
     TVM_FFI_ICHECK(opt_composite.has_value());
     std::string name = opt_composite.value();
 
-    // Collect the constants and attributes of all operator calls inside the composite body.
-    CollectFromCompositeFunctionBody collector(this);
+    // TensorRT patterns describe a single primitive operator and use the Composite function only
+    // to bind that operator's arguments and attributes.
+    CollectFromCompositeFunctionBody collector;
     collector.VisitExpr(fn->body);
+    TVM_FFI_ICHECK(collector.operator_call_ != nullptr)
+        << "TensorRT Composite function " << name
+        << " must contain exactly one primitive Relax operator call";
 
-    // Capture the args to the "Composite" function as inputs for this node.
-    std::vector<JSONGraphNodeEntry> inputs;
-    for (const auto& arg : call_node->args) {
-      auto res = VisitExpr(arg);
-      inputs.insert(inputs.end(), res.begin(), res.end());
+    // Bind Composite parameters back to the caller. The primitive operator's tensor arguments
+    // are serialized below in their original order, regardless of whether they are constants or
+    // parameters. Non-tensor scalar and shape arguments have already been captured as attributes.
+    TVM_FFI_ICHECK_EQ(fn->params.size(), call_node->args.size());
+    ffi::Map<Var, Expr> param_bindings;
+    for (size_t i = 0; i < call_node->args.size(); ++i) {
+      param_bindings.Set(fn->params[i], call_node->args[i]);
     }
 
-    // Capture constants from the composite function body as additional inputs for this node.
-    for (const auto& node : collector.args_) {
-      inputs.emplace_back(node);
+    std::vector<JSONGraphNodeEntry> inputs;
+    auto append_tensor_inputs = [&](const auto& self, const Expr& expr) -> void {
+      if (const auto* tuple = expr.as<TupleNode>()) {
+        for (const Expr& field : tuple->fields) self(self, field);
+        return;
+      }
+      Type type = GetType(expr);
+      if (type->IsInstance<TensorTypeNode>() || type->IsInstance<TupleTypeNode>()) {
+        auto entries = VisitExpr(expr);
+        inputs.insert(inputs.end(), entries.begin(), entries.end());
+      }
+    };
+    for (const Expr& arg : collector.operator_call_->args) {
+      append_tensor_inputs(append_tensor_inputs, Bind(arg, param_bindings));
     }
 
     // Create the final node.
@@ -179,13 +293,13 @@ class TensorRTJSONSerializer : public JSONSerializer {
   static void SaveGlobalAttributes(std::shared_ptr<JSONGraphNode> node) {
     auto ctx = transform::PassContext::Current();
     auto cfg = ctx->GetConfig<TensorRTCompilerConfig>("relax.ext.tensorrt.options");
-    if (!cfg.defined()) {
-      cfg = AttrsWithDefaultValues<TensorRTCompilerConfig>();
+    if (!cfg.has_value()) {
+      cfg = transform::PassConfigWithDefaults<TensorRTCompilerConfig>();
     }
     TVM_FFI_ICHECK_EQ(cfg.value()->tensorrt_version.size(), 3);
-    ffi::Array<int64_t> tensorrt_version = {cfg.value()->tensorrt_version[0].IntValue(),
-                                            cfg.value()->tensorrt_version[1].IntValue(),
-                                            cfg.value()->tensorrt_version[2].IntValue()};
+    ffi::Array<int64_t> tensorrt_version = {cfg.value()->tensorrt_version[0],
+                                            cfg.value()->tensorrt_version[1],
+                                            cfg.value()->tensorrt_version[2]};
     node->SetAttr("tensorrt_version", std::move(tensorrt_version));
     node->SetAttr("use_implicit_batch", static_cast<int64_t>(cfg.value()->use_implicit_batch));
     node->SetAttr("max_workspace_size", static_cast<int64_t>(cfg.value()->max_workspace_size));
@@ -198,14 +312,18 @@ class TensorRTJSONSerializer : public JSONSerializer {
   ffi::Map<Var, Expr> bindings_;
 };
 
-void CollectFromCompositeFunctionBody::VisitExpr_(const ConstantNode* constant_node) {
-  for (const auto& entry : serializer_->VisitExpr(ffi::GetRef<Constant>(constant_node))) {
-    args_.emplace_back(entry);
-  }
-}
-
 void CollectFromCompositeFunctionBody::VisitExpr_(const CallNode* call_node) {
-  SetGenericAttributes(call_node);
+  TVM_FFI_ICHECK(call_node->op->IsInstance<OpNode>())
+      << "TensorRT Composite functions must contain exactly one primitive Relax operator call";
+  TVM_FFI_ICHECK(operator_call_ == nullptr)
+      << "TensorRT Composite functions must contain exactly one primitive Relax operator call";
+  operator_call_ = call_node;
+  if (!TrySetLayoutTransformAttributes(call_node)) {
+    SetGenericAttributes(call_node);
+    SetArgumentAttributes(call_node);
+    SetStridedSliceArguments(call_node);
+    MaybeFillReduceAxes(call_node);
+  }
   ExprVisitor::VisitExpr_(call_node);
 }
 
@@ -255,9 +373,9 @@ inline constexpr bool IsTensorRTRuntimeEnabled() {
  * \return Array of three integers for major, minor, and patch, or empty array if TensorRT graph
  * runtime is not enabled.
  */
-ffi::Array<Integer> GetTensorRTVersion() {
+ffi::Array<int64_t> GetTensorRTVersion() {
 #if TVM_GRAPH_EXECUTOR_TENSORRT
-  return {Integer(NV_TENSORRT_MAJOR), Integer(NV_TENSORRT_MINOR), Integer(NV_TENSORRT_PATCH)};
+  return {NV_TENSORRT_MAJOR, NV_TENSORRT_MINOR, NV_TENSORRT_PATCH};
 #else
   return {};
 #endif  // TVM_GRAPH_EXECUTOR_TENSORRT

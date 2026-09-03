@@ -26,7 +26,8 @@
 #define TVM_TIR_EXPR_FUNCTOR_H_
 
 #include <tvm/ir/node_functor.h>
-#include <tvm/tirx/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/tirx/buffer_region.h>
 
 #include <utility>
 
@@ -86,9 +87,9 @@ class ExprFunctor;
   });
 
 template <typename R, typename... Args>
-class ExprFunctor<R(const PrimExpr& n, Args...)> {
+class ExprFunctor<R(const Expr& n, Args...)> {
  private:
-  using TSelf = ExprFunctor<R(const PrimExpr& n, Args...)>;
+  using TSelf = ExprFunctor<R(const Expr& n, Args...)>;
   using FType = NodeFunctor<R(const ffi::ObjectRef& n, TSelf* self, Args...)>;
 
  public:
@@ -102,55 +103,52 @@ class ExprFunctor<R(const PrimExpr& n, Args...)> {
    * \param args Additional arguments.
    * \return The result of the call
    */
-  R operator()(const PrimExpr& n, Args... args) {
-    return VisitExpr(n, std::forward<Args>(args)...);
-  }
+  R operator()(const Expr& n, Args... args) { return VisitExpr(n, std::forward<Args>(args)...); }
   /*!
    * \brief The functor call.
    * \param n The expression node.
    * \param args Additional arguments.
    * \return The result of the call
    */
-  virtual R VisitExpr(const PrimExpr& n, Args... args) {
+  virtual R VisitExpr(const Expr& n, Args... args) {
     static FType vtable = InitVTable();
     return vtable(n, this, std::forward<Args>(args)...);
   }
   // Functions that can be overriden by subclass
   virtual R VisitExpr_(const VarNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const SizeVarNode* op, Args... args) {
-    return VisitExpr_(static_cast<const VarNode*>(op), std::forward<Args>(args)...);
-  }
-  virtual R VisitExpr_(const BufferLoadNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const ProducerLoadNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const LetNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const TensorLoadNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const OpaqueExprNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const BufferRegionNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const TupleNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const TupleGetItemNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::LetNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
   virtual R VisitExpr_(const CallNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const AddNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const SubNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const MulNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const DivNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const ModNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const FloorDivNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const FloorModNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const MinNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const MaxNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const EQNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const NENode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const LTNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const LENode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const GTNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const GENode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const AndNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const OrNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const ReduceNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const CastNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const NotNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const SelectNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const RampNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const BroadcastNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const ShuffleNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::AddNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::SubNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::MulNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::DivNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::ModNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::FloorDivNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::FloorModNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::MinNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::MaxNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::EQNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::NENode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::LTNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::LENode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::GTNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::GENode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::AndNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::OrNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::CastNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::NotNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::SelectNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::RampNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::BroadcastNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::ShuffleNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
   virtual R VisitExpr_(const IntImmNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
   virtual R VisitExpr_(const FloatImmNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
-  virtual R VisitExpr_(const StringImmNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
+  virtual R VisitExpr_(const prim::StringImmNode* op, Args... args) EXPR_FUNCTOR_DEFAULT;
   virtual R VisitExprDefault_(const ffi::Object* op, Args...) {
     TVM_FFI_THROW(InternalError) << "Do not have a default for " << op->GetTypeKey();
     TVM_FFI_UNREACHABLE();
@@ -162,38 +160,39 @@ class ExprFunctor<R(const PrimExpr& n, Args...)> {
     FType vtable;
     // Set dispatch
     IR_EXPR_FUNCTOR_DISPATCH(VarNode);
-    IR_EXPR_FUNCTOR_DISPATCH(SizeVarNode);
-    IR_EXPR_FUNCTOR_DISPATCH(BufferLoadNode);
-    IR_EXPR_FUNCTOR_DISPATCH(ProducerLoadNode);
-    IR_EXPR_FUNCTOR_DISPATCH(LetNode);
+    IR_EXPR_FUNCTOR_DISPATCH(TensorLoadNode);
+    IR_EXPR_FUNCTOR_DISPATCH(OpaqueExprNode);
+    IR_EXPR_FUNCTOR_DISPATCH(BufferRegionNode);
+    IR_EXPR_FUNCTOR_DISPATCH(TupleNode);
+    IR_EXPR_FUNCTOR_DISPATCH(TupleGetItemNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::LetNode);
     IR_EXPR_FUNCTOR_DISPATCH(CallNode);
-    IR_EXPR_FUNCTOR_DISPATCH(AddNode);
-    IR_EXPR_FUNCTOR_DISPATCH(SubNode);
-    IR_EXPR_FUNCTOR_DISPATCH(MulNode);
-    IR_EXPR_FUNCTOR_DISPATCH(DivNode);
-    IR_EXPR_FUNCTOR_DISPATCH(ModNode);
-    IR_EXPR_FUNCTOR_DISPATCH(FloorDivNode);
-    IR_EXPR_FUNCTOR_DISPATCH(FloorModNode);
-    IR_EXPR_FUNCTOR_DISPATCH(MinNode);
-    IR_EXPR_FUNCTOR_DISPATCH(MaxNode);
-    IR_EXPR_FUNCTOR_DISPATCH(EQNode);
-    IR_EXPR_FUNCTOR_DISPATCH(NENode);
-    IR_EXPR_FUNCTOR_DISPATCH(LTNode);
-    IR_EXPR_FUNCTOR_DISPATCH(LENode);
-    IR_EXPR_FUNCTOR_DISPATCH(GTNode);
-    IR_EXPR_FUNCTOR_DISPATCH(GENode);
-    IR_EXPR_FUNCTOR_DISPATCH(AndNode);
-    IR_EXPR_FUNCTOR_DISPATCH(OrNode);
-    IR_EXPR_FUNCTOR_DISPATCH(ReduceNode);
-    IR_EXPR_FUNCTOR_DISPATCH(CastNode);
-    IR_EXPR_FUNCTOR_DISPATCH(NotNode);
-    IR_EXPR_FUNCTOR_DISPATCH(SelectNode);
-    IR_EXPR_FUNCTOR_DISPATCH(RampNode);
-    IR_EXPR_FUNCTOR_DISPATCH(ShuffleNode);
-    IR_EXPR_FUNCTOR_DISPATCH(BroadcastNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::AddNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::SubNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::MulNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::DivNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::ModNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::FloorDivNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::FloorModNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::MinNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::MaxNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::EQNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::NENode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::LTNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::LENode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::GTNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::GENode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::AndNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::OrNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::CastNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::NotNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::SelectNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::RampNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::ShuffleNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::BroadcastNode);
     IR_EXPR_FUNCTOR_DISPATCH(IntImmNode);
     IR_EXPR_FUNCTOR_DISPATCH(FloatImmNode);
-    IR_EXPR_FUNCTOR_DISPATCH(StringImmNode);
+    IR_EXPR_FUNCTOR_DISPATCH(prim::StringImmNode);
     vtable.Finalize();
     return vtable;
   }
@@ -205,7 +204,7 @@ class ExprFunctor<R(const PrimExpr& n, Args...)> {
 /*!
  * \brief ExprVisitor
  */
-class TVM_DLL ExprVisitor : public ExprFunctor<void(const PrimExpr&)> {
+class TVM_DLL ExprVisitor : public ExprFunctor<void(const Expr&)> {
  public:
   using ExprFunctor::operator();
 
@@ -213,83 +212,87 @@ class TVM_DLL ExprVisitor : public ExprFunctor<void(const PrimExpr&)> {
   using ExprFunctor::VisitExpr;
   // list of functions to override.
   void VisitExpr_(const VarNode* op) override;
-  void VisitExpr_(const SizeVarNode* op) override;
-  void VisitExpr_(const BufferLoadNode* op) override;
-  void VisitExpr_(const ProducerLoadNode* op) override;
-  void VisitExpr_(const LetNode* op) override;
+  void VisitExpr_(const TensorLoadNode* op) override;
+  void VisitExpr_(const OpaqueExprNode* op) override;
+  void VisitExpr_(const BufferRegionNode* op) override;
+  void VisitExpr_(const TupleNode* op) override;
+  void VisitExpr_(const TupleGetItemNode* op) override;
+  void VisitExpr_(const prim::LetNode* op) override;
   void VisitExpr_(const CallNode* op) override;
-  void VisitExpr_(const AddNode* op) override;
-  void VisitExpr_(const SubNode* op) override;
-  void VisitExpr_(const MulNode* op) override;
-  void VisitExpr_(const DivNode* op) override;
-  void VisitExpr_(const ModNode* op) override;
-  void VisitExpr_(const FloorDivNode* op) override;
-  void VisitExpr_(const FloorModNode* op) override;
-  void VisitExpr_(const MinNode* op) override;
-  void VisitExpr_(const MaxNode* op) override;
-  void VisitExpr_(const EQNode* op) override;
-  void VisitExpr_(const NENode* op) override;
-  void VisitExpr_(const LTNode* op) override;
-  void VisitExpr_(const LENode* op) override;
-  void VisitExpr_(const GTNode* op) override;
-  void VisitExpr_(const GENode* op) override;
-  void VisitExpr_(const AndNode* op) override;
-  void VisitExpr_(const OrNode* op) override;
-  void VisitExpr_(const ReduceNode* op) override;
-  void VisitExpr_(const CastNode* op) override;
-  void VisitExpr_(const NotNode* op) override;
-  void VisitExpr_(const SelectNode* op) override;
-  void VisitExpr_(const RampNode* op) override;
-  void VisitExpr_(const BroadcastNode* op) override;
-  void VisitExpr_(const ShuffleNode* op) override;
+  void VisitExpr_(const prim::AddNode* op) override;
+  void VisitExpr_(const prim::SubNode* op) override;
+  void VisitExpr_(const prim::MulNode* op) override;
+  void VisitExpr_(const prim::DivNode* op) override;
+  void VisitExpr_(const prim::ModNode* op) override;
+  void VisitExpr_(const prim::FloorDivNode* op) override;
+  void VisitExpr_(const prim::FloorModNode* op) override;
+  void VisitExpr_(const prim::MinNode* op) override;
+  void VisitExpr_(const prim::MaxNode* op) override;
+  void VisitExpr_(const prim::EQNode* op) override;
+  void VisitExpr_(const prim::NENode* op) override;
+  void VisitExpr_(const prim::LTNode* op) override;
+  void VisitExpr_(const prim::LENode* op) override;
+  void VisitExpr_(const prim::GTNode* op) override;
+  void VisitExpr_(const prim::GENode* op) override;
+  void VisitExpr_(const prim::AndNode* op) override;
+  void VisitExpr_(const prim::OrNode* op) override;
+  void VisitExpr_(const prim::CastNode* op) override;
+  void VisitExpr_(const prim::NotNode* op) override;
+  void VisitExpr_(const prim::SelectNode* op) override;
+  void VisitExpr_(const prim::RampNode* op) override;
+  void VisitExpr_(const prim::BroadcastNode* op) override;
+  void VisitExpr_(const prim::ShuffleNode* op) override;
   void VisitExpr_(const IntImmNode* op) override;
   void VisitExpr_(const FloatImmNode* op) override;
-  void VisitExpr_(const StringImmNode* op) override;
+  void VisitExpr_(const prim::StringImmNode* op) override;
 };
 
 /*!
  * \brief ExprMutator that mutates expressions.
  */
-class TVM_DLL ExprMutator : protected ExprFunctor<PrimExpr(const PrimExpr&)> {
+class TVM_DLL ExprMutator : protected ExprFunctor<Expr(const Expr&)> {
  public:
   using ExprFunctor::operator();
 
  protected:
   using ExprFunctor::VisitExpr;
+  /*! \brief Visit a primitive expression and verify that it remains primitive. */
+  PrimExpr VisitPrimExpr(const PrimExpr& expr) { return VisitExpr(expr).as_or_throw<PrimExpr>(); }
   // list of functions to override.
-  PrimExpr VisitExpr_(const VarNode* op) override;
-  PrimExpr VisitExpr_(const SizeVarNode* op) override;
-  PrimExpr VisitExpr_(const BufferLoadNode* op) override;
-  PrimExpr VisitExpr_(const ProducerLoadNode* op) override;
-  PrimExpr VisitExpr_(const LetNode* op) override;
-  PrimExpr VisitExpr_(const CallNode* op) override;
-  PrimExpr VisitExpr_(const AddNode* op) override;
-  PrimExpr VisitExpr_(const SubNode* op) override;
-  PrimExpr VisitExpr_(const MulNode* op) override;
-  PrimExpr VisitExpr_(const DivNode* op) override;
-  PrimExpr VisitExpr_(const ModNode* op) override;
-  PrimExpr VisitExpr_(const FloorDivNode* op) override;
-  PrimExpr VisitExpr_(const FloorModNode* op) override;
-  PrimExpr VisitExpr_(const MinNode* op) override;
-  PrimExpr VisitExpr_(const MaxNode* op) override;
-  PrimExpr VisitExpr_(const EQNode* op) override;
-  PrimExpr VisitExpr_(const NENode* op) override;
-  PrimExpr VisitExpr_(const LTNode* op) override;
-  PrimExpr VisitExpr_(const LENode* op) override;
-  PrimExpr VisitExpr_(const GTNode* op) override;
-  PrimExpr VisitExpr_(const GENode* op) override;
-  PrimExpr VisitExpr_(const AndNode* op) override;
-  PrimExpr VisitExpr_(const OrNode* op) override;
-  PrimExpr VisitExpr_(const ReduceNode* op) override;
-  PrimExpr VisitExpr_(const CastNode* op) override;
-  PrimExpr VisitExpr_(const NotNode* op) override;
-  PrimExpr VisitExpr_(const SelectNode* op) override;
-  PrimExpr VisitExpr_(const RampNode* op) override;
-  PrimExpr VisitExpr_(const BroadcastNode* op) override;
-  PrimExpr VisitExpr_(const ShuffleNode* op) override;
-  PrimExpr VisitExpr_(const IntImmNode* op) override;
-  PrimExpr VisitExpr_(const FloatImmNode* op) override;
-  PrimExpr VisitExpr_(const StringImmNode* op) override;
+  Expr VisitExpr_(const VarNode* op) override;
+  Expr VisitExpr_(const TensorLoadNode* op) override;
+  Expr VisitExpr_(const OpaqueExprNode* op) override;
+  Expr VisitExpr_(const BufferRegionNode* op) override;
+  Expr VisitExpr_(const TupleNode* op) override;
+  Expr VisitExpr_(const TupleGetItemNode* op) override;
+  Expr VisitExpr_(const prim::LetNode* op) override;
+  Expr VisitExpr_(const CallNode* op) override;
+  Expr VisitExpr_(const prim::AddNode* op) override;
+  Expr VisitExpr_(const prim::SubNode* op) override;
+  Expr VisitExpr_(const prim::MulNode* op) override;
+  Expr VisitExpr_(const prim::DivNode* op) override;
+  Expr VisitExpr_(const prim::ModNode* op) override;
+  Expr VisitExpr_(const prim::FloorDivNode* op) override;
+  Expr VisitExpr_(const prim::FloorModNode* op) override;
+  Expr VisitExpr_(const prim::MinNode* op) override;
+  Expr VisitExpr_(const prim::MaxNode* op) override;
+  Expr VisitExpr_(const prim::EQNode* op) override;
+  Expr VisitExpr_(const prim::NENode* op) override;
+  Expr VisitExpr_(const prim::LTNode* op) override;
+  Expr VisitExpr_(const prim::LENode* op) override;
+  Expr VisitExpr_(const prim::GTNode* op) override;
+  Expr VisitExpr_(const prim::GENode* op) override;
+  Expr VisitExpr_(const prim::AndNode* op) override;
+  Expr VisitExpr_(const prim::OrNode* op) override;
+  Expr VisitExpr_(const prim::CastNode* op) override;
+  Expr VisitExpr_(const prim::NotNode* op) override;
+  Expr VisitExpr_(const prim::SelectNode* op) override;
+  Expr VisitExpr_(const prim::RampNode* op) override;
+  Expr VisitExpr_(const prim::BroadcastNode* op) override;
+  Expr VisitExpr_(const prim::ShuffleNode* op) override;
+  Expr VisitExpr_(const IntImmNode* op) override;
+  Expr VisitExpr_(const FloatImmNode* op) override;
+  Expr VisitExpr_(const prim::StringImmNode* op) override;
 };
 
 }  // namespace tirx

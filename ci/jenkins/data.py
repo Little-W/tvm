@@ -33,10 +33,6 @@ import sys
 files_to_stash = {
     # Executables and build files needed to run c++ tests
     "cpptest": ["build/cpptest", "build/build.ninja", "build/CMakeFiles/rules.ninja"],
-    # Folder for hexagon build
-    "hexagon_api": [
-        "build/hexagon_api_output",
-    ],
     # runtime files
     "tvm_runtime": ["build/lib/libtvm_runtime.so", "build/config.cmake"],
     # compiler files
@@ -44,6 +40,11 @@ files_to_stash = {
         "build/lib/libtvm_compiler.so",
         "build/lib/libtvm_runtime.so",
         "build/lib/libtvm_ffi.so",
+        "build/lib/libtvm_runtime_cuda.so",
+        "build/lib/libtvm_runtime_vulkan.so",
+        "build/lib/libtvm_runtime_opencl.so",
+        "build/lib/libtvm_runtime_rocm.so",
+        "build/lib/libtvm_runtime_extra.so",
         "build/libtvm_allvisible.so",
         "build/config.cmake",
     ],

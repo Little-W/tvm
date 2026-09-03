@@ -25,7 +25,7 @@
 
 #include <tvm/arith/int_set.h>
 #include <tvm/ir/expr.h>
-#include <tvm/tirx/expr.h>
+#include <tvm/ir/prim/expr.h>
 #include <tvm/tirx/stmt.h>
 
 #include <unordered_map>
@@ -77,7 +77,7 @@ IntSet DeduceBound(PrimExpr v, PrimExpr cond,
  * \param consider_stores If stores are considered.
  * \return The domain that covers all the calls or provides within the given statement.
  */
-Region DomainTouched(const Stmt& body, const tirx::Buffer& buffer, bool consider_loads,
+Region DomainTouched(const Stmt& body, const tirx::BufferVar& buffer, bool consider_loads,
                      bool consider_stores);
 
 }  // namespace arith

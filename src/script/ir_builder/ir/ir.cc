@@ -19,8 +19,8 @@
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/module.h>
-#include <tvm/script/ir_builder/ir/ir.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/script/ir_builder/ir/ir.h>
 
 #include "./utils.h"
 
@@ -28,6 +28,14 @@ namespace tvm {
 namespace script {
 namespace ir_builder {
 namespace ir {
+
+using tvm::script::ir_builder::details::Namer;
+
+TVM_STATIC_IR_FUNCTOR(Namer, vtable)
+    .set_dispatch<tvm::VarNode>([](const ffi::ObjectRef& node, ffi::String name) -> void {
+      VarNode* var = const_cast<VarNode*>(node.as<VarNode>());
+      var->name = name;
+    });
 
 IRModuleFrame IRModule() {
   ffi::ObjectPtr<IRModuleFrameNode> n = ffi::make_object<IRModuleFrameNode>();
@@ -38,20 +46,23 @@ IRModuleFrame IRModule() {
 
 // DeclFunction lives at the IR layer because an IRModule may host
 // heterogeneous function kinds (e.g. relax::Function, tirx::PrimFunc).
-// To derive the GlobalVar's struct_info_ without coupling the IR layer to
+// To derive the GlobalVar's ty without coupling the IR layer to
 // any specific dialect, dispatch is keyed by the function's type-key:
 // each dialect registers its own handler that maps a function of that
-// type to the appropriate struct_info.
-inline ffi::Optional<ffi::ObjectRef> GetGlobalVarStructInfo(const BaseFunc& func) {
-  if (func->struct_info_.defined()) {
-    return func->struct_info_;
+// type to the appropriate ty.
+inline ffi::Optional<Type> GetGlobalVarType(const BaseFunc& func) {
+  if (!func->ty.IsMissing()) {
+    return func->ty;
   }
   // Registry: "script.ir_builder.decl_function.<type-key>" — per-function-kind
-  // handler that derives the GlobalVar struct_info from the function signature.
+  // handler that derives the GlobalVar ty from the function signature.
   // Grep hint: grep -rn 'script.ir_builder.decl_function.' src/
   const std::string key = "script.ir_builder.decl_function." + func->GetTypeKey();
   if (auto fn = tvm::ffi::Function::GetGlobal(key)) {
-    return (*fn)(func).cast<ffi::Optional<ffi::ObjectRef>>();
+    ffi::Optional<ffi::ObjectRef> result = (*fn)(func).cast<ffi::Optional<ffi::ObjectRef>>();
+    if (result.has_value()) {
+      return result.value().as_or_throw<Type>();
+    }
   }
   return std::nullopt;
 }
@@ -62,8 +73,8 @@ GlobalVar DeclFunction(const ffi::String& func_name, const BaseFunc& func_signat
       << "function " << func_name << " already exists";
 
   GlobalVar gv = GlobalVar(func_name);
-  if (auto sinfo = GetGlobalVarStructInfo(func_signature)) {
-    gv->struct_info_ = sinfo.value();
+  if (auto ty = GetGlobalVarType(func_signature)) {
+    gv->ty = ty.value();
   } else {
     TVM_FFI_THROW(InternalError) << "Unsupported function type: " << func_signature->GetTypeKey();
   }
@@ -81,8 +92,8 @@ void DefFunction(const ffi::String& func_name, const BaseFunc& func) {
       << "function " << func_name << " does not exist, please declare it first.";
   const GlobalVar& gv = (*it).second;
   frame->functions.Set(gv, func);
-  if (auto sinfo = GetGlobalVarStructInfo(func)) {
-    gv->struct_info_ = sinfo.value();
+  if (auto ty = GetGlobalVarType(func)) {
+    gv->ty = ty.value();
   } else {
     TVM_FFI_THROW(InternalError) << "Unsupported function type: " << func->GetTypeKey();
   }
@@ -113,10 +124,10 @@ void ModuleSetAttr(const ffi::String& key, const ffi::Optional<ffi::ObjectRef>& 
                    bool allow_override) {
   if (IRBuilder::IsInScope()) {
     IRModuleFrame frame = FindModuleFrame();
-    if (!allow_override && frame->attrs.find(key) != frame->attrs.end() && value.defined()) {
+    if (!allow_override && frame->attrs.find(key) != frame->attrs.end() && value.has_value()) {
       TVM_FFI_THROW(ValueError) << "Duplicate module attr " << key;
     }
-    if (value.defined()) {
+    if (value.has_value()) {
       frame->attrs.Set(key, value.value());
     } else {
       frame->attrs.erase(key);
@@ -149,11 +160,11 @@ VDevice LookupVDevice(ffi::String target_kind, int device_index) {
       TVM_FFI_THROW(ValueError) << "The target VDevice in the GlobalInfos was not found.";
     }
     if (target_kind == "vdevice") {
-      return Downcast<VDevice>(vdevices[device_index]);
+      return vdevices[device_index].as_or_throw<VDevice>();
     }
     int count = 0;
     for (auto vdevice : vdevices) {
-      auto vdev = Downcast<VDevice>(vdevice);
+      auto vdev = vdevice.as_or_throw<VDevice>();
       if (vdev->target->kind->name == target_kind) {
         if (count == device_index) {
           return vdev;
@@ -166,6 +177,14 @@ VDevice LookupVDevice(ffi::String target_kind, int device_index) {
   return VDevice();
 }
 
+bool LookupName(const ffi::String& name) {
+  if (IRBuilder::IsInScope()) {
+    IRModuleFrame frame = FindModuleFrame();
+    return frame->global_var_map.find(name) != frame->global_var_map.end();
+  }
+  return false;
+}
+
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
   refl::GlobalDef()
@@ -176,7 +195,8 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def("script.ir_builder.ir.ModuleGetAttr", ModuleGetAttr)
       .def("script.ir_builder.ir.ModuleSetAttr", ModuleSetAttr)
       .def("script.ir_builder.ir.ModuleGlobalInfos", ModuleGlobalInfos)
-      .def("script.ir_builder.ir.LookupVDevice", LookupVDevice);
+      .def("script.ir_builder.ir.LookupVDevice", LookupVDevice)
+      .def("script.ir_builder.ir.LookupName", LookupName);
 }
 
 }  // namespace ir

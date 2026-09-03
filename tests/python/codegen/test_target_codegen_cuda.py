@@ -21,11 +21,12 @@ import numpy as np
 import pytest
 
 import tvm
-import tvm.contrib.nvcc
+import tvm.support.nvcc
 import tvm.testing
-from tvm.contrib.nvcc import have_bf16, have_fp16, have_int8
 from tvm.script import ir as I
 from tvm.script import tirx as T
+from tvm.support.nvcc import have_bf16, have_fp16, have_int8
+from tvm.testing import env
 
 
 @pytest.fixture(autouse=True, params=["nvcc", "nvrtc"])
@@ -37,13 +38,13 @@ def setup_cuda_compile_mode(request):
         except ImportError:
             pytest.skip("cuda-python not available, skipping nvrtc tests")
 
-    orig_func = tvm.contrib.nvcc.tvm_callback_cuda_compile
+    orig_func = tvm.support.nvcc.tvm_callback_cuda_compile
 
     def compile_mode_wrapper(code):
         if mode == "nvcc":
-            return tvm.contrib.nvcc.compile_cuda(code, target_format="fatbin", compiler="nvcc")
+            return tvm.support.nvcc.compile_cuda(code, target_format="fatbin", compiler="nvcc")
         elif mode == "nvrtc":
-            return tvm.contrib.nvcc.compile_cuda(code, target_format="cubin", compiler="nvrtc")
+            return tvm.support.nvcc.compile_cuda(code, target_format="cubin", compiler="nvrtc")
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
@@ -53,8 +54,8 @@ def setup_cuda_compile_mode(request):
     tvm.register_global_func("tvm_callback_cuda_compile", orig_func, override=True)
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_cuda_vectorize_add():
     num_thread = 8
 
@@ -69,9 +70,9 @@ def test_cuda_vectorize_add():
         one = tvm.tirx.const(1, vec_dtype)
         num_blocks = (n + num_thread - 1) // num_thread
 
-        @I.ir_module
+        @I.ir_module(s_tir=True)
         class Module:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(A: T.Buffer((n,), vec_dtype), B: T.Buffer((n,), vec_dtype)):
                 T.func_attr({"tirx.noalias": True})
                 for i_0 in T.thread_binding(num_blocks, thread="blockIdx.x"):
@@ -85,11 +86,14 @@ def test_cuda_vectorize_add():
 
         fun = tvm.compile(Module, target="cuda")
 
-        dev = tvm.cuda(0)
-        a = tvm.runtime.empty((n,), vec_dtype, dev).copyfrom(np.random.uniform(size=(n, lanes)))
-        c = tvm.runtime.empty((n,), vec_dtype, dev)
-        fun(a, c)
-        tvm.testing.assert_allclose(c.numpy(), a.numpy() + 1)
+        def run_and_check():
+            dev = tvm.cuda(0)
+            a = tvm.runtime.empty((n,), vec_dtype, dev).copyfrom(np.random.uniform(size=(n, lanes)))
+            c = tvm.runtime.empty((n,), vec_dtype, dev)
+            fun(a, c)
+            tvm.testing.assert_allclose(c.numpy(), a.numpy() + 1)
+
+        tvm.testing.run_with_gpu_lock(run_and_check)
 
     check_cuda("float32", 64, 2)
     check_cuda("float32", 64, 3)
@@ -106,8 +110,8 @@ def test_cuda_vectorize_add():
     check_cuda("float16", 64, 8)
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_cuda_bf16_vectorize_add():
     if not have_bf16(tvm.cuda(0).compute_version):
         print("skip because gpu does not support bf16")
@@ -132,9 +136,9 @@ def test_cuda_bf16_vectorize_add():
         num_blocks = n // num_thread
         one = tvm.tirx.Broadcast(tvm.tirx.const(1, "bfloat16"), lanes)
 
-        @I.ir_module
+        @I.ir_module(s_tir=True)
         class Module:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(A: T.Buffer((n,), vec_dtype), B: T.Buffer((n,), vec_dtype)):
                 T.func_attr({"tirx.noalias": True})
                 for i_0 in T.thread_binding(num_blocks, thread="blockIdx.x"):
@@ -149,14 +153,18 @@ def test_cuda_bf16_vectorize_add():
             disabled_pass=["tirx.BF16Promote", "tirx.BF16CastElimination", "tirx.BF16TypeLowering"]
         ):
             fun = tvm.compile(Module, target="cuda")
-        dev = tvm.cuda(0)
-        np_a = np.random.uniform(size=(n, lanes)).astype("float32")
-        np_a = np_bf162np_float(np_float2np_bf16(np_a))
-        a = tvm.runtime.empty((n,), vec_dtype, dev).copyfrom(np_float2np_bf16(np_a))
-        c = tvm.runtime.empty((n,), vec_dtype, dev)
-        fun(a, c)
-        c = tvm.runtime.empty((n, lanes), "uint16", dev).copyfrom(c)
-        tvm.testing.assert_allclose(c.numpy(), np_float2np_bf16(np_a + 1))
+
+        def run_and_check():
+            dev = tvm.cuda(0)
+            np_a = np.random.uniform(size=(n, lanes)).astype("float32")
+            np_a = np_bf162np_float(np_float2np_bf16(np_a))
+            a = tvm.runtime.empty((n,), vec_dtype, dev).copyfrom(np_float2np_bf16(np_a))
+            c = tvm.runtime.empty((n,), vec_dtype, dev)
+            fun(a, c)
+            c = tvm.runtime.empty((n, lanes), "uint16", dev).copyfrom(c)
+            tvm.testing.assert_allclose(c.numpy(), np_float2np_bf16(np_a + 1))
+
+        tvm.testing.run_with_gpu_lock(run_and_check)
 
     check_cuda(64, 2)
     check_cuda(64, 4)
@@ -164,8 +172,8 @@ def test_cuda_bf16_vectorize_add():
     check_cuda(64, 8)
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_cuda_multiply_add():
     num_thread = 8
 
@@ -176,9 +184,9 @@ def test_cuda_multiply_add():
         vec_dtype = f"{dtype}x{lanes}"
         num_blocks = n // num_thread
 
-        @I.ir_module
+        @I.ir_module(s_tir=True)
         class Module:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(
                 A: T.Buffer((n,), vec_dtype),
                 B: T.Buffer((n,), vec_dtype),
@@ -200,30 +208,33 @@ def test_cuda_multiply_add():
         np_b = np.random.randint(low=-128, high=127, size=(n, lanes))
         np_c = np.random.randint(low=0, high=127, size=(n,))
         np_d = [sum(x * y) + z for x, y, z in zip(np_a, np_b, np_c)]
-        dev = tvm.cuda(0)
-        a = tvm.runtime.empty((n,), vec_dtype, dev).copyfrom(np_a)
-        b = tvm.runtime.empty((n,), vec_dtype, dev).copyfrom(np_b)
-        c = tvm.runtime.empty((n,), "int32", dev).copyfrom(np_c)
-        d = tvm.runtime.empty((n,), "int32", dev)
-        fun(a, b, c, d)
-        tvm.testing.assert_allclose(d.numpy(), np_d)
+
+        def run_and_check():
+            dev = tvm.cuda(0)
+            a = tvm.runtime.empty((n,), vec_dtype, dev).copyfrom(np_a)
+            b = tvm.runtime.empty((n,), vec_dtype, dev).copyfrom(np_b)
+            c = tvm.runtime.empty((n,), "int32", dev).copyfrom(np_c)
+            d = tvm.runtime.empty((n,), "int32", dev)
+            fun(a, b, c, d)
+            tvm.testing.assert_allclose(d.numpy(), np_d)
+
+        tvm.testing.run_with_gpu_lock(run_and_check)
 
     check_cuda("int8", 64, 4)
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_cuda_vectorize_load():
     num_thread = 8
 
     def check_cuda(dtype, n, lanes):
-        dev = tvm.cuda(0)
         vec_dtype = f"{dtype}x{lanes}"
         num_blocks = n // num_thread
 
-        @I.ir_module
+        @I.ir_module(s_tir=True)
         class Module:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(A: T.Buffer((n,), vec_dtype), B: T.Buffer((n,), vec_dtype)):
                 T.func_attr({"tirx.noalias": True})
                 for i_0 in T.thread_binding(num_blocks, thread="blockIdx.x"):
@@ -236,11 +247,15 @@ def test_cuda_vectorize_load():
 
         fun = tvm.compile(Module, target="cuda")
 
-        np_a = np.random.randint(low=-128, high=127, size=(n, lanes))
-        a = tvm.runtime.empty((n,), vec_dtype, dev).copyfrom(np_a)
-        b = tvm.runtime.empty((n,), vec_dtype, dev)
-        fun(a, b)
-        tvm.testing.assert_allclose(a.numpy(), b.numpy())
+        def run_and_check():
+            dev = tvm.cuda(0)
+            np_a = np.random.randint(low=-128, high=127, size=(n, lanes))
+            a = tvm.runtime.empty((n,), vec_dtype, dev).copyfrom(np_a)
+            b = tvm.runtime.empty((n,), vec_dtype, dev)
+            fun(a, b)
+            tvm.testing.assert_allclose(a.numpy(), b.numpy())
+
+        tvm.testing.run_with_gpu_lock(run_and_check)
 
     check_cuda("int8", 64, 2)
     check_cuda("int8", 64, 3)
@@ -249,17 +264,16 @@ def test_cuda_vectorize_load():
     check_cuda("int8", 64, 16)
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_cuda_make_int8():
     def check_cuda(n, value, lanes):
         dtype = "int8"
-        dev = tvm.cuda(0)
         const_value = tvm.tirx.const(value, dtype=dtype)
 
-        @I.ir_module
+        @I.ir_module(s_tir=True)
         class Module:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(A: T.Buffer((n, lanes), dtype)):
                 T.func_attr({"tirx.noalias": True})
                 for i in T.thread_binding(n, thread="blockIdx.x"):
@@ -272,10 +286,14 @@ def test_cuda_make_int8():
 
         fun = tvm.compile(Module, target="cuda")
 
-        np_a = np.full((n, lanes), value, dtype=dtype)
-        a = tvm.runtime.empty(np_a.shape, dtype, dev)
-        fun(a)
-        np.testing.assert_equal(a.numpy(), np_a)
+        def run_and_check():
+            dev = tvm.cuda(0)
+            np_a = np.full((n, lanes), value, dtype=dtype)
+            a = tvm.runtime.empty(np_a.shape, dtype, dev)
+            fun(a)
+            np.testing.assert_equal(a.numpy(), np_a)
+
+        tvm.testing.run_with_gpu_lock(run_and_check)
 
     check_cuda(64, np.uint8(0xAB).view(np.int8), 4)
     check_cuda(64, 0, 4)
@@ -288,17 +306,15 @@ def test_cuda_make_int8():
     check_cuda(64, -3, 2)
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_cuda_inf_nan():
-    target = "cuda"
-
-    def check_inf_nan(dev, n, value, dtype):
+    def check_inf_nan(n, value, dtype):
         inf_value = tvm.tirx.const(value, dtype=dtype)
 
-        @I.ir_module
+        @I.ir_module(s_tir=True)
         class Module:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(A: T.Buffer((n,), dtype), C: T.Buffer((n,), dtype)):
                 T.func_attr({"tirx.noalias": True})
                 for i_0 in T.thread_binding(1, thread="blockIdx.x"):
@@ -312,27 +328,37 @@ def test_cuda_inf_nan():
 
         fun = tvm.compile(Module, target="cuda")
 
-        a = tvm.runtime.empty((n,), dtype, dev)
-        c = tvm.runtime.empty((n,), dtype, dev)
-        # Only need to test compiling here
-        fun(a, c)
+        def run_and_check():
+            dev = tvm.cuda(0)
+            a = tvm.runtime.empty((n,), dtype, dev)
+            c = tvm.runtime.empty((n,), dtype, dev)
+            fun(a, c)
 
-    dev = tvm.device(target, 0)
+        tvm.testing.run_with_gpu_lock(run_and_check)
 
-    check_inf_nan(dev, 1, -float("inf"), "float32")
-    check_inf_nan(dev, 1, -float("inf"), "float64")
-    check_inf_nan(dev, 1, float("inf"), "float32")
-    check_inf_nan(dev, 1, float("inf"), "float64")
-    check_inf_nan(dev, 1, float("nan"), "float32")
-    check_inf_nan(dev, 1, float("nan"), "float64")
+    check_inf_nan(1, -float("inf"), "float32")
+    check_inf_nan(1, -float("inf"), "float64")
+    check_inf_nan(1, float("inf"), "float32")
+    check_inf_nan(1, float("inf"), "float64")
+    check_inf_nan(1, float("nan"), "float32")
+    check_inf_nan(1, float("nan"), "float64")
 
 
-@tvm.testing.parametrize_targets("cuda", "rocm")
-def test_crossthread_reduction1(target, dev):
+@pytest.mark.parametrize(
+    "target",
+    [
+        pytest.param("cuda", marks=pytest.mark.gpu),
+        pytest.param("rocm", marks=pytest.mark.gpu),
+    ],
+)
+def test_crossthread_reduction1(target):
+    if not tvm.testing.device_enabled(target):
+        pytest.skip(f"{target} not enabled")
+
     def sched(nthd):
-        @I.ir_module
+        @I.ir_module(s_tir=True)
         class Module:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(var_A: T.handle, var_B: T.handle):
                 T.func_attr({"tirx.noalias": True})
                 n, m = T.int32(), T.int32()
@@ -359,24 +385,38 @@ def test_crossthread_reduction1(target, dev):
         nn = 3
         # checks three typical cases
         vals = [nthd - 1, nthd, nthd + 1]
-        for kk in [x for x in vals]:
-            size = (nn, kk)
-            a = tvm.runtime.tensor(np.random.uniform(size=size).astype("float32"), dev)
-            b = tvm.runtime.tensor(np.zeros(nn, dtype="float32"), dev)
-            func(a, b)
-            tvm.testing.assert_allclose(b.numpy(), np.sum(a.numpy(), axis=1), rtol=1e-3)
+
+        def run_and_check():
+            dev = tvm.device_from_target(target)
+            for kk in vals:
+                size = (nn, kk)
+                a = tvm.runtime.tensor(np.random.uniform(size=size).astype("float32"), dev)
+                b = tvm.runtime.tensor(np.zeros(nn, dtype="float32"), dev)
+                func(a, b)
+                tvm.testing.assert_allclose(b.numpy(), np.sum(a.numpy(), axis=1), rtol=1e-3)
+
+        tvm.testing.run_with_gpu_lock(run_and_check)
 
     verify(16)
     verify(32)
     verify(64)
 
 
-@tvm.testing.parametrize_targets("cuda", "rocm")
-def test_crossthread_reduction2(target, dev):
+@pytest.mark.parametrize(
+    "target",
+    [
+        pytest.param("cuda", marks=pytest.mark.gpu),
+        pytest.param("rocm", marks=pytest.mark.gpu),
+    ],
+)
+def test_crossthread_reduction2(target):
+    if not tvm.testing.device_enabled(target):
+        pytest.skip(f"{target} not enabled")
+
     def sched(nthdx, nthdy):
-        @I.ir_module
+        @I.ir_module(s_tir=True)
         class Module:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(var_A: T.handle, var_B: T.handle):
                 T.func_attr({"tirx.noalias": True})
                 n, k0, k1 = T.int32(), T.int32(), T.int32()
@@ -414,12 +454,17 @@ def test_crossthread_reduction2(target, dev):
         # checks three typical cases
         vx = [nthdx - 1, nthdx, nthdx + 1]
         vy = [nthdy - 1, nthdy, nthdy + 1]
-        for kk0, kk1 in [(x, y) for x in vx for y in vy]:
-            size = (nn, kk0, kk1)
-            a = tvm.runtime.tensor(np.random.uniform(size=size).astype("float32"), dev)
-            b = tvm.runtime.tensor(np.zeros(nn, dtype="float32"), dev)
-            func(a, b)
-            tvm.testing.assert_allclose(b.numpy(), np.sum(a.numpy(), axis=(1, 2)), rtol=1e-3)
+
+        def run_and_check():
+            dev = tvm.device_from_target(target)
+            for kk0, kk1 in [(x, y) for x in vx for y in vy]:
+                size = (nn, kk0, kk1)
+                a = tvm.runtime.tensor(np.random.uniform(size=size).astype("float32"), dev)
+                b = tvm.runtime.tensor(np.zeros(nn, dtype="float32"), dev)
+                func(a, b)
+                tvm.testing.assert_allclose(b.numpy(), np.sum(a.numpy(), axis=(1, 2)), rtol=1e-3)
+
+        tvm.testing.run_with_gpu_lock(run_and_check)
 
     verify(16, 16)
     verify(32, 32)
@@ -427,12 +472,12 @@ def test_crossthread_reduction2(target, dev):
     verify(32, 16)
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_cuda_reduction_binding():
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
-        @T.prim_func
+        @T.prim_func(s_tir=True)
         def main(A: T.Buffer((96, 32), "float32"), B: T.Buffer((96,), "float32")):
             T.func_attr({"tirx.noalias": True})
             for k in range(32):
@@ -450,17 +495,17 @@ def test_cuda_reduction_binding():
     func = tvm.compile(Module, target="cuda")
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_cuda_const_float_to_half():
     # This import is required to use nvcc to perform code gen;
     # otherwise it is found that the code gen is done by nvrtc.
 
     half_const = tvm.tirx.const(0.5, dtype="float16")
 
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
-        @T.prim_func
+        @T.prim_func(s_tir=True)
         def main(a: T.Buffer((2, 3, 4), "float16"), C: T.Buffer((2, 3, 4), "bool")):
             T.func_attr({"tirx.noalias": True})
             for i_j_k_fused_0 in T.thread_binding(1, thread="blockIdx.x"):
@@ -476,27 +521,31 @@ def test_cuda_const_float_to_half():
 
     func = tvm.compile(Module, target="cuda")
 
-    dev = tvm.cuda(0)
     shape = (2, 3, 4)
     a_np = np.random.uniform(size=shape).astype("float16")
     c_np = np.zeros(shape=shape, dtype="bool")
-    a = tvm.runtime.tensor(a_np, dev)
-    c = tvm.runtime.tensor(c_np, dev)
-    func(a, c)
-    np.testing.assert_equal(c.numpy(), a_np > 0.5)
+
+    def run_and_check():
+        dev = tvm.cuda(0)
+        a = tvm.runtime.tensor(a_np, dev)
+        c = tvm.runtime.tensor(c_np, dev)
+        func(a, c)
+        np.testing.assert_equal(c.numpy(), a_np > 0.5)
+
+    tvm.testing.run_with_gpu_lock(run_and_check)
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_cuda_floordiv_with_vectorization():
     with tvm.target.Target("cuda"):
         # B[i] = A[floordiv(i, k)]
         n = 256
         k = 37
 
-        @I.ir_module
+        @I.ir_module(s_tir=True)
         class Module:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(A: T.Buffer((256,), "float32"), B: T.Buffer((256,), "float32")):
                 T.func_attr({"tirx.noalias": True})
                 for i_0 in T.thread_binding(1, thread="blockIdx.x"):
@@ -510,26 +559,29 @@ def test_cuda_floordiv_with_vectorization():
 
         func = tvm.compile(Module, target="cuda")
 
-        dev = tvm.cuda(0)
-        a_np = np.random.uniform(size=(n,)).astype("float32")
-        b_np = np.array([a_np[i // k] for i in range(0, n)])
-        a_nd = tvm.runtime.tensor(a_np, dev)
-        b_nd = tvm.runtime.tensor(np.zeros(b_np.shape, dtype=b_np.dtype), dev)
-        func(a_nd, b_nd)
-        tvm.testing.assert_allclose(b_nd.numpy(), b_np, rtol=1e-3)
+        def run_and_check():
+            dev = tvm.cuda(0)
+            a_np = np.random.uniform(size=(n,)).astype("float32")
+            b_np = np.array([a_np[i // k] for i in range(0, n)])
+            a_nd = tvm.runtime.tensor(a_np, dev)
+            b_nd = tvm.runtime.tensor(np.zeros(b_np.shape, dtype=b_np.dtype), dev)
+            func(a_nd, b_nd)
+            tvm.testing.assert_allclose(b_nd.numpy(), b_np, rtol=1e-3)
+
+        tvm.testing.run_with_gpu_lock(run_and_check)
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_cuda_floormod_with_vectorization():
     with tvm.target.Target("cuda"):
         # B[i] = A[floormod(i, k)]
         n = 256
         k = 37
 
-        @I.ir_module
+        @I.ir_module(s_tir=True)
         class Module:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(A: T.Buffer((256,), "float32"), B: T.Buffer((256,), "float32")):
                 T.func_attr({"tirx.noalias": True})
                 for i_0 in T.thread_binding(1, thread="blockIdx.x"):
@@ -543,42 +595,93 @@ def test_cuda_floormod_with_vectorization():
 
         func = tvm.compile(Module, target="cuda")
 
-        dev = tvm.cuda(0)
-        a_np = np.random.uniform(size=(n,)).astype("float32")
-        b_np = np.array([a_np[i % k] for i in range(0, n)])
-        a_nd = tvm.runtime.tensor(a_np, dev)
-        b_nd = tvm.runtime.tensor(np.zeros(b_np.shape, dtype=b_np.dtype), dev)
-        func(a_nd, b_nd)
-        tvm.testing.assert_allclose(b_nd.numpy(), b_np, rtol=1e-3)
+        def run_and_check():
+            dev = tvm.cuda(0)
+            a_np = np.random.uniform(size=(n,)).astype("float32")
+            b_np = np.array([a_np[i % k] for i in range(0, n)])
+            a_nd = tvm.runtime.tensor(a_np, dev)
+            b_nd = tvm.runtime.tensor(np.zeros(b_np.shape, dtype=b_np.dtype), dev)
+            func(a_nd, b_nd)
+            tvm.testing.assert_allclose(b_nd.numpy(), b_np, rtol=1e-3)
+
+        tvm.testing.run_with_gpu_lock(run_and_check)
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
-def test_vectorized_casts():
-    def check(t0, t1, factor):
-        if (t0 == "float16" or t1 == "float16") and not have_fp16(tvm.cuda(0).compute_version):
-            print("Skip because gpu does not have fp16 support")
-            return
+_VECTORIZED_CAST_TYPES_4 = [
+    "float16",
+    "float32",
+    "int8",
+    "uint8",
+    "int16",
+    "uint16",
+    "int32",
+    "uint32",
+    "float64",
+    "int64",
+    "uint64",
+]
+_VECTORIZED_CAST_TYPES_8 = [
+    "float16",
+    "float32",
+    "int8",
+    "uint8",
+    "int16",
+    "uint16",
+    "int32",
+    "uint32",
+]
 
-        n = 128
-        num_thread = n // factor
 
-        @I.ir_module
-        class Module:
-            @T.prim_func
-            def main(A: T.Buffer((n,), t0), B: T.Buffer((n,), t1), C: T.Buffer((n,), t0)):
-                T.func_attr({"tirx.noalias": True})
-                for i_0 in T.thread_binding(num_thread, thread="threadIdx.x"):
-                    for i_1 in T.vectorized(factor):
-                        with T.sblock("C"):
-                            v_i = T.axis.spatial(n, i_0 * factor + i_1)
-                            T.reads(A[v_i], B[v_i])
-                            T.writes(C[v_i])
-                            C[v_i] = A[v_i] + T.Cast(t0, B[v_i])
+def _skip_vectorized_cast(t0, t1):
+    if t0 == t1:
+        return True
+    # CUDA does support cast between {u}int8 and fp16.
+    skip_set = {"float16", "uint8", "int8"}
+    return t0 in skip_set and t1 in skip_set
 
-        func = tvm.compile(Module, target="cuda")
 
-        # correctness
+_VECTORIZED_CAST_CASES = [
+    (t0, t1, 4)
+    for t0 in _VECTORIZED_CAST_TYPES_4
+    for t1 in _VECTORIZED_CAST_TYPES_4
+    if not _skip_vectorized_cast(t0, t1)
+] + [
+    (t0, t1, 8)
+    for t0 in _VECTORIZED_CAST_TYPES_8
+    for t1 in _VECTORIZED_CAST_TYPES_8
+    if not _skip_vectorized_cast(t0, t1)
+]
+_VECTORIZED_CAST_CASES += [("int8", "uint8", 16), ("uint8", "int8", 16)]
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
+@pytest.mark.parametrize("t0,t1,factor", _VECTORIZED_CAST_CASES)
+def test_vectorized_casts(t0, t1, factor):
+    if (t0 == "float16" or t1 == "float16") and not have_fp16(tvm.cuda(0).compute_version):
+        print("Skip because gpu does not have fp16 support")
+        return
+
+    n = 128
+    num_thread = n // factor
+
+    @I.ir_module(s_tir=True)
+    class Module:
+        @T.prim_func(s_tir=True)
+        def main(A: T.Buffer((n,), t0), B: T.Buffer((n,), t1), C: T.Buffer((n,), t0)):
+            T.func_attr({"tirx.noalias": True})
+            for i_0 in T.thread_binding(num_thread, thread="threadIdx.x"):
+                for i_1 in T.vectorized(factor):
+                    with T.sblock("C"):
+                        v_i = T.axis.spatial(n, i_0 * factor + i_1)
+                        T.reads(A[v_i], B[v_i])
+                        T.writes(C[v_i])
+                        C[v_i] = A[v_i] + T.Cast(t0, B[v_i])
+
+    func = tvm.compile(Module, target="cuda")
+
+    # correctness
+    def run_and_check():
         dev = tvm.cuda(0)
         low, high = (0, 20) if t0.startswith("u") or t1.startswith("u") else (-10, 10)
         a_np = np.random.randint(low, high, size=n).astype(t0)
@@ -590,35 +693,7 @@ def test_vectorized_casts():
         func(a_nd, b_nd, c_nd)
         tvm.testing.assert_allclose(c_nd.numpy(), c_np, rtol=1e-3)
 
-    def skip(t0, t1):
-        if t0 == t1:
-            return True
-        # CUDA does support cast between {u}int8 and fp16.
-        skip_set = {"float16", "uint8", "int8"}
-        if t0 in skip_set and t1 in skip_set:
-            return True
-        return False
-
-    types_4 = [
-        "float16",
-        "float32",
-        "int8",
-        "uint8",
-        "int16",
-        "uint16",
-        "int32",
-        "uint32",
-        "float64",
-        "int64",
-        "uint64",
-    ]
-    types_8 = ["float16", "float32", "int8", "uint8", "int16", "uint16", "int32", "uint32"]
-    for t0, t1 in [(x, y) for x in types_4 for y in types_4 if not skip(x, y)]:
-        check(t0, t1, 4)
-    for t0, t1 in [(x, y) for x in types_8 for y in types_8 if not skip(x, y)]:
-        check(t0, t1, 8)
-    check("int8", "uint8", 16)
-    check("uint8", "int8", 16)
+    tvm.testing.run_with_gpu_lock(run_and_check)
 
 
 def sched(compute_fn, dtype, n=128):
@@ -629,9 +704,9 @@ def sched(compute_fn, dtype, n=128):
     For n=128 this gives: blockIdx.x=1, threadIdx.x=32, serial=1, vectorized=4.
     """
 
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
-        @T.prim_func
+        @T.prim_func(s_tir=True)
         def main(A: T.Buffer((n,), dtype), B: T.Buffer((n,), dtype)):
             T.func_attr({"tirx.noalias": True})
             for i0_0 in T.thread_binding(1, thread="blockIdx.x"):
@@ -647,8 +722,8 @@ def sched(compute_fn, dtype, n=128):
     return tvm.compile(Module, target="cuda")
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_vectorized_intrin1():
     test_funcs = [
         (tvm.tirx.floor, lambda x: np.floor(x)),
@@ -692,19 +767,23 @@ def test_vectorized_intrin1():
 
         n = 128
         f = sched(tvm_intrin, dtype, n)
-        dev = tvm.cuda(0)
-        a = tvm.runtime.tensor(np.random.uniform(0, 1, size=n).astype(dtype), dev)
-        b = tvm.runtime.tensor(np.zeros(shape=(n,)).astype(dtype), dev)
-        f(a, b)
-        tvm.testing.assert_allclose(b.numpy(), np_func(a.numpy()), atol=1e-3, rtol=1e-3)
+
+        def run_and_check():
+            dev = tvm.cuda(0)
+            a = tvm.runtime.tensor(np.random.uniform(0, 1, size=n).astype(dtype), dev)
+            b = tvm.runtime.tensor(np.zeros(shape=(n,)).astype(dtype), dev)
+            f(a, b)
+            tvm.testing.assert_allclose(b.numpy(), np_func(a.numpy()), atol=1e-3, rtol=1e-3)
+
+        tvm.testing.run_with_gpu_lock(run_and_check)
 
     for func in test_funcs:
         run_test(*func, "float32")
         run_test(*func, "float16")
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_vectorized_intrin2(dtype="float32"):
     c2 = tvm.tirx.const(2, dtype=dtype)
     test_funcs = [
@@ -715,18 +794,22 @@ def test_vectorized_intrin2(dtype="float32"):
     def run_test(tvm_intrin, np_func):
         n = 128
         f = sched(lambda x: tvm_intrin(x, c2), dtype, n)
-        dev = tvm.cuda(0)
-        a = tvm.runtime.tensor(np.random.uniform(0, 1, size=n).astype(dtype), dev)
-        b = tvm.runtime.tensor(np.zeros(shape=(n,)).astype(dtype), dev)
-        f(a, b)
-        tvm.testing.assert_allclose(b.numpy(), np_func(a.numpy()), atol=1e-3, rtol=1e-3)
+
+        def run_and_check():
+            dev = tvm.cuda(0)
+            a = tvm.runtime.tensor(np.random.uniform(0, 1, size=n).astype(dtype), dev)
+            b = tvm.runtime.tensor(np.zeros(shape=(n,)).astype(dtype), dev)
+            f(a, b)
+            tvm.testing.assert_allclose(b.numpy(), np_func(a.numpy()), atol=1e-3, rtol=1e-3)
+
+        tvm.testing.run_with_gpu_lock(run_and_check)
 
     for func in test_funcs:
         run_test(*func)
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_vectorized_popcount():
     def ref_popcount(x):
         cnt = 0
@@ -738,33 +821,36 @@ def test_vectorized_popcount():
     def run_test(dtype):
         n = 128
         f = sched(lambda x: tvm.tirx.popcount(x), dtype, n)
-        dev = tvm.cuda(0)
-        a = tvm.runtime.tensor(np.random.randint(0, 100000, size=n).astype(dtype), dev)
-        b = tvm.runtime.tensor(np.zeros(shape=(n,)).astype(dtype), dev)
-        f(a, b)
-        ref = np.vectorize(ref_popcount)(a.numpy())
-        tvm.testing.assert_allclose(b.numpy(), ref)
+
+        def run_and_check():
+            dev = tvm.cuda(0)
+            a = tvm.runtime.tensor(np.random.randint(0, 100000, size=n).astype(dtype), dev)
+            b = tvm.runtime.tensor(np.zeros(shape=(n,)).astype(dtype), dev)
+            f(a, b)
+            ref = np.vectorize(ref_popcount)(a.numpy())
+            tvm.testing.assert_allclose(b.numpy(), ref)
+
+        tvm.testing.run_with_gpu_lock(run_and_check)
 
     run_test("uint32")
     run_test("uint64")
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_cuda_vectorize_load_permute_pad():
     def check_cuda(dtype, n, l, padding, lanes):
         if dtype == "float16" and not have_fp16(tvm.cuda(0).compute_version):
             print("Skip because gpu does not have fp16 support")
             return
 
-        dev = tvm.cuda(0)
         zero = tvm.tirx.const(0, dtype)
         dim0 = n // lanes
         dim1 = l + 2 * padding
 
-        @I.ir_module
+        @I.ir_module(s_tir=True)
         class Module:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(A: T.Buffer((n, l), dtype), B: T.Buffer((dim0, dim1, lanes), dtype)):
                 T.func_attr({"tirx.noalias": True})
                 for i in T.thread_binding(dim0, thread="blockIdx.x"):
@@ -783,14 +869,19 @@ def test_cuda_vectorize_load_permute_pad():
         fun = tvm.compile(Module, target="cuda")
 
         np_a = np.random.randint(low=-128, high=127, size=(n, l)).astype(dtype)
-        a = tvm.runtime.empty((n, l), dtype, dev).copyfrom(np_a)
-        b = tvm.runtime.empty((dim0, dim1, lanes), dtype, dev)
-        fun(a, b)
         np_a_reshape = np_a.reshape(n // lanes, lanes, l).transpose(0, 2, 1)
         ref = np.pad(
             np_a_reshape, ((0, 0), (padding, padding), (0, 0)), mode="constant", constant_values=0
         )
-        tvm.testing.assert_allclose(b.numpy(), ref)
+
+        def run_and_check():
+            dev = tvm.cuda(0)
+            a = tvm.runtime.empty((n, l), dtype, dev).copyfrom(np_a)
+            b = tvm.runtime.empty((dim0, dim1, lanes), dtype, dev)
+            fun(a, b)
+            tvm.testing.assert_allclose(b.numpy(), ref)
+
+        tvm.testing.run_with_gpu_lock(run_and_check)
 
     check_cuda("int8", 64, 16, 3, 2)
     check_cuda("uint8", 64, 16, 3, 2)
@@ -801,13 +892,13 @@ def test_cuda_vectorize_load_permute_pad():
     check_cuda("float32", 64, 16, 3, 4)
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_try_unaligned_vector_load():
     def build(N, C_N, offset):
-        @I.ir_module
+        @I.ir_module(s_tir=True)
         class Module:
-            @T.prim_func
+            @T.prim_func(s_tir=True)
             def main(A: T.Buffer((N,), "float16"), C: T.Buffer((C_N,), "float16")):
                 T.func_attr({"tirx.noalias": True})
                 for i_0 in T.thread_binding(C_N // 2, thread="threadIdx.x"):
@@ -821,18 +912,22 @@ def test_try_unaligned_vector_load():
         f = tvm.tirx.build(Module, target="cuda")
 
         kernel_source = f.imports[0].inspect_source()
-        dev = tvm.cuda()
         a_data = np.arange(0, N).astype("float16")
-        a = tvm.runtime.tensor(a_data, dev)
-        c = tvm.runtime.tensor(np.zeros(C_N, dtype="float16"), dev)
-        f(a, c)
 
-        return a_data, c.numpy(), kernel_source
+        def run_and_check():
+            dev = tvm.cuda()
+            a = tvm.runtime.tensor(a_data, dev)
+            c = tvm.runtime.tensor(np.zeros(C_N, dtype="float16"), dev)
+            f(a, c)
+            return c.numpy()
+
+        c = tvm.testing.run_with_gpu_lock(run_and_check)
+        return a_data, c, kernel_source
 
     # Unaligned case: N=3, C_N=2, offset=1
     a_data, c, kernel_source = build(3, 2, 1)
     # (uint1*)(A + (1)) is invalid
-    assert "A + (1)" not in kernel_source
+    assert "A_ptr + (1)" not in kernel_source
 
     expected = a_data[1 : 2 + 1]
     assert np.allclose(c, expected), f"expected={expected}\nactual={c}"
@@ -840,16 +935,16 @@ def test_try_unaligned_vector_load():
     # Aligned case: N=4, C_N=2, offset=2
     a_data, c, kernel_source = build(4, 2, 2)
     # (uint1*)(A + (2)) is a valid vector load
-    assert "A + 2" in kernel_source
+    assert "A_ptr + 2" in kernel_source
 
     expected = a_data[2 : 2 + 2]
     assert np.allclose(c, expected), f"expected={expected}\nactual={c}"
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_cuda_thread_sync_inside_condition():
-    @T.prim_func
+    @T.prim_func(s_tir=True)
     def func1(A: T.Buffer((4, 4), "float32")) -> None:
         A_shared = T.sblock_alloc_buffer((4, 4), "float32", scope="shared")
         for bx in T.thread_binding(1, "blockIdx.x"):
@@ -860,7 +955,7 @@ def test_cuda_thread_sync_inside_condition():
                     for i, j in T.grid(4, 4):
                         A[i, j] = A_shared[i, j] + 1.0
 
-    @T.prim_func
+    @T.prim_func(s_tir=True)
     def func2(A: T.Buffer((4, 4), "float32")) -> None:
         A_shared = T.sblock_alloc_buffer((4, 4), "float32", scope="shared")
         for bx in T.thread_binding(1, "blockIdx.x"):
@@ -871,7 +966,7 @@ def test_cuda_thread_sync_inside_condition():
                     for i, j in T.grid(4, 4):
                         A[i, j] = A_shared[i, j] + 1.0
 
-    @T.prim_func
+    @T.prim_func(s_tir=True)
     def func3(A: T.Buffer((4, 4), "float32")) -> None:
         A_shared = T.sblock_alloc_buffer((4, 4), "float32", scope="shared")
         for bx in T.thread_binding(1, "blockIdx.x"):
@@ -893,57 +988,59 @@ def test_cuda_thread_sync_inside_condition():
     tvm.compile(mod, target="cuda")
 
 
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_invalid_reinterpret():
-    @T.prim_func
+    @T.prim_func(s_tir=True)
     def func(A: T.Buffer((4,), "uint32"), B: T.Buffer((4,), "uint8")) -> None:
         for tx in T.thread_binding(4, "threadIdx.x"):
             B[tx] = T.call_intrin("uint8", "tirx.reinterpret", A[tx])
 
-    with pytest.raises(tvm.error.TVMError):
+    with pytest.raises(RuntimeError):
         tvm.compile(func, target="cuda")
 
 
-@tvm.testing.requires_cuda
-@tvm.testing.requires_cuda_compute_version(9)
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda_compute(9), reason="need cuda compute >= 9.0")
 def test_cuda_tensormap():
     # fmt: off
-    @T.prim_func
+    @T.prim_func(s_tir=True)
     def main(A_ptr: T.handle):
         A = T.match_buffer(A_ptr, (16, 16), dtype="float32", align=16)
 
-        A_map: T.handle("tensormap") = T.tvm_stack_alloca("tensormap", 1)
+        A_map: T.let[T.handle("tensormap")] = T.tvm_stack_alloca("tensormap", 1)
         T.call_packed("runtime.cuTensorMapInit", A_map, "float32", 2, A.data,
                       16, 16, 64, 16, 16, 1, 1, 0, 0, 0, 0)
 
         for blockIdx in T.thread_binding(1, thread="blockIdx.x"):
             for threadIdx in T.thread_binding(128, thread="threadIdx.x"):
                 if threadIdx == 0:
-                    A[0, 0] = T.reinterpret("float64", A_map)
+                    A[0, 0] = T.Cast("float32", T.address_of(A_map))
     # fmt: on
 
     mod = tvm.IRModule({"main": main})
     mod = tvm.compile(mod, target="cuda")
     assert (
         """
-extern "C" __global__ void __launch_bounds__(128) main_kernel(float* __restrict__ A, const __grid_constant__ CUtensorMap A_map) {
+extern "C" __global__ void __launch_bounds__(128) main_kernel(float* __restrict__ A_ptr, const __grid_constant__ CUtensorMap A_map) {
   if (((int)threadIdx.x) == 0) {
-    A[0] = ((float)(*(double *)(&(A_map))));
+    A_ptr[0] = ((float)((unsigned long long)(&(A_map))));
   }
 }""".strip()
         in mod.mod.imports[0].inspect_source()
     )
 
 
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_cuda_device_func_call():
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def add(a: T.float32, b: T.float32) -> T.float32:
             return a + b
 
-        @T.prim_func
+        @T.prim_func(s_tir=True)
         def main(
             A: T.Buffer((1024, 1024), "float32"),
             B: T.Buffer((1024, 1024), "float32"),
@@ -958,13 +1055,14 @@ def test_cuda_device_func_call():
     assert 'extern "C" __device__ float add(float a, float b) {\n  return (a + b);\n}' in cuda_code
 
 
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_cuda_float_const_hex_format():
     """Test that float constants are emitted in hexadecimal format for precision"""
 
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
-        @T.prim_func
+        @T.prim_func(s_tir=True)
         def main(
             A: T.Buffer((1024, 1024), "float32"),
         ):
@@ -977,27 +1075,28 @@ def test_cuda_float_const_hex_format():
     assert "0x1.2f684bda12f68p-5f" in cuda_code
 
 
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_device_host_call_same_func():
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def add(a: T.int32, b: T.int32) -> T.int32:
             return a + b
 
-        @T.prim_func
+        @T.prim_func(s_tir=True)
         def main(
             A: T.Buffer((128, 128), "int32"),
             B: T.Buffer((128, 128), "int32"),
             C: T.Buffer((128, 128), "int32"),
         ):
-            length: T.int32 = Module.add(64, 64)  # Call from host
+            length: T.let[T.int32] = Module.add(64, 64)  # Call from host
             for bx in T.thread_binding(length, "blockIdx.x"):
                 for tx in T.thread_binding(length, "threadIdx.x"):
                     C[bx, tx] = Module.add(A[bx, tx], B[bx, tx])  # Call from device
 
     # 1. If we set host to llvm, it will raise an error of
-    #    "the tirx.ret should be transformed to return zero before the llvm code generation."
+    #    "Return should be transformed to return zero before LLVM code generation."
     #    Need to revisit this.
     # 2. We set a dummy mcpu value for testing purpose,
     #    in order to avoid checking a function is host or device based on the "cpu" substring.
@@ -1007,21 +1106,26 @@ def test_device_host_call_same_func():
     assert 'extern "C" __device__ int add(int a, int b) {\n  return (a + b);\n}' in cuda_code
 
     # Run a simple test
-    dev = tvm.cuda(0)
     a_np = np.random.randint(0, 10, (128, 128), dtype="int32")
     b_np = np.random.randint(0, 10, (128, 128), dtype="int32")
-    a_tvm = tvm.runtime.tensor(a_np, device=dev)
-    b_tvm = tvm.runtime.tensor(b_np, device=dev)
-    c_tvm = tvm.runtime.empty((128, 128), dtype="int32", device=dev)
-    lib["main"](a_tvm, b_tvm, c_tvm)
-    tvm.testing.assert_allclose(c_tvm.numpy(), a_np + b_np)
+
+    def run_and_check():
+        dev = tvm.cuda(0)
+        a_tvm = tvm.runtime.tensor(a_np, device=dev)
+        b_tvm = tvm.runtime.tensor(b_np, device=dev)
+        c_tvm = tvm.runtime.empty((128, 128), dtype="int32", device=dev)
+        lib["main"](a_tvm, b_tvm, c_tvm)
+        tvm.testing.assert_allclose(c_tvm.numpy(), a_np + b_np)
+
+    tvm.testing.run_with_gpu_lock(run_and_check)
 
 
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_thread_return():
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
-        @T.prim_func
+        @T.prim_func(s_tir=True)
         def main(A: T.Buffer((16, 16), "float32"), B: T.Buffer((16, 16), "float32")):
             for bx in T.thread_binding(32, "blockIdx.x"):
                 for tx in T.thread_binding(32, "threadIdx.x"):
@@ -1034,10 +1138,10 @@ def test_thread_return():
     assert "return;" in cuda_code
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_cuda_loop_step():
-    @T.prim_func
+    @T.prim_func(s_tir=True)
     def cuda_loop_step(
         A: T.Buffer((1024,), "float32"),
         B: T.Buffer((1024,), "float32"),
@@ -1055,26 +1159,30 @@ def test_cuda_loop_step():
 
     cuda_src = lib.mod.imports[0].inspect_source()
     assert "i += 96" in cuda_src
-    dev = tvm.cuda(0)
     a_np = np.random.uniform(1, 100, (1024,)).astype("float32")
     b_np = np.random.uniform(1, 100, (1024,)).astype("float32")
     c_np = np.zeros((1024,), dtype="float32")
-    a_nd = tvm.runtime.tensor(a_np, dev)
-    b_nd = tvm.runtime.tensor(b_np, dev)
-    c_nd = tvm.runtime.tensor(c_np, dev)
-    lib["main"](a_nd, b_nd, c_nd)
-    tvm.testing.assert_allclose(c_nd.numpy(), a_np + b_np)
+
+    def run_and_check():
+        dev = tvm.cuda(0)
+        a_nd = tvm.runtime.tensor(a_np, dev)
+        b_nd = tvm.runtime.tensor(b_np, dev)
+        c_nd = tvm.runtime.tensor(c_np, dev)
+        lib["main"](a_nd, b_nd, c_nd)
+        tvm.testing.assert_allclose(c_nd.numpy(), a_np + b_np)
+
+    tvm.testing.run_with_gpu_lock(run_and_check)
 
 
-@tvm.testing.requires_gpu
-@tvm.testing.requires_cuda
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_export_load_with_fallback(monkeypatch, tmp_path):
     """Force the codegen wrapper into the fallback branch, then export+load+run."""
     n = 1024
 
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
-        @T.prim_func
+        @T.prim_func(s_tir=True)
         def main(A: T.Buffer((n,), "float32"), B: T.Buffer((n,), "float32")):
             T.func_attr({"tirx.noalias": True})
             for i_0 in T.thread_binding(n // 32, thread="blockIdx.x"):
@@ -1093,13 +1201,17 @@ def test_export_load_with_fallback(monkeypatch, tmp_path):
     host_lib.export_library(lib_path)
     reloaded = tvm.runtime.load_module(lib_path)
 
-    dev = tvm.cuda(0)
     a_np = np.random.uniform(size=(n,)).astype("float32")
     b_np = np.zeros((n,), dtype="float32")
-    a = tvm.runtime.tensor(a_np, dev)
-    b = tvm.runtime.tensor(b_np, dev)
-    reloaded["main"](a, b)
-    np.testing.assert_allclose(b.numpy(), a_np + 1.0, rtol=1e-5)
+
+    def run_and_check():
+        dev = tvm.cuda(0)
+        a = tvm.runtime.tensor(a_np, dev)
+        b = tvm.runtime.tensor(b_np, dev)
+        reloaded["main"](a, b)
+        np.testing.assert_allclose(b.numpy(), a_np + 1.0, rtol=1e-5)
+
+    tvm.testing.run_with_gpu_lock(run_and_check)
 
 
 if __name__ == "__main__":

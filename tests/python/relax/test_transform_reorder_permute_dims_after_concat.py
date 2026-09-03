@@ -70,6 +70,26 @@ class TestSimple(Base):
             return out
 
 
+class TestDoNotRewriteUnknownRank(Base):
+    """Do not rewrite implicit permutations when their rank is unknown."""
+
+    @I.ir_module
+    class Before:
+        @R.function
+        def main(
+            x: R.Tensor(dtype="float32"),
+            y: R.Tensor(dtype="float32"),
+        ):
+            with R.dataflow():
+                x_t = R.permute_dims(x)
+                y_t = R.permute_dims(y)
+                out = R.concat([x_t, y_t], axis=0)
+                R.output(out)
+            return out
+
+    Expected = Before
+
+
 class TestCombineExplicitAndImplicitAxes(Base):
     """Check for explicit axes to be permuted
 
@@ -257,6 +277,35 @@ class TestCheckForRewriteBeforeIncompatibleChange(Base):
                 out_AB = R.matmul(x, matmul_weight_AB)
 
                 out = (out_AB, out_CD)
+                R.output(out)
+            return out
+
+
+class TestNegativeConcatAxis(Base):
+    @I.ir_module
+    class Before:
+        @R.function
+        def main(
+            x: R.Tensor([1, 4, 8, 8], "float32"),
+            y: R.Tensor([1, 4, 8, 8], "float32"),
+        ):
+            with R.dataflow():
+                xt = R.permute_dims(x, axes=[0, 2, 3, 1])
+                yt = R.permute_dims(y, axes=[0, 2, 3, 1])
+                out = R.concat([xt, yt], axis=-1)
+                R.output(out)
+            return out
+
+    @I.ir_module
+    class Expected:
+        @R.function
+        def main(
+            x: R.Tensor([1, 4, 8, 8], "float32"),
+            y: R.Tensor([1, 4, 8, 8], "float32"),
+        ):
+            with R.dataflow():
+                merged = R.concat([x, y], axis=1)
+                out = R.permute_dims(merged, axes=[0, 2, 3, 1])
                 R.output(out)
             return out
 

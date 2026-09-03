@@ -24,11 +24,11 @@
 #include <tvm/arith/analyzer.h>
 #include <tvm/arith/int_solver.h>
 #include <tvm/arith/pattern.h>
+#include <tvm/ffi/dtype.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
-#include <tvm/runtime/data_type.h>
+#include <tvm/ir/prim/expr.h>
 #include <tvm/tirx/analysis.h>
-#include <tvm/tirx/expr.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 
@@ -80,27 +80,29 @@ void DebugPrint(const std::vector<PrimExpr>& current_ineq_set,
  */
 class NormalizeComparisons : public ExprMutator {
  public:
-  PrimExpr VisitExpr_(const EQNode* op) override { return Make<EQ>(op->a, op->b); }
-  PrimExpr VisitExpr_(const NENode* op) override { return Make<NE>(op->a, op->b); }
-  PrimExpr VisitExpr_(const LTNode* op) override { return Make<LT>(op->a, op->b); }
-  PrimExpr VisitExpr_(const LENode* op) override { return Make<LE>(op->a, op->b); }
-  PrimExpr VisitExpr_(const GTNode* op) override { return Make<LT>(op->b, op->a); }
-  PrimExpr VisitExpr_(const GENode* op) override { return Make<LE>(op->b, op->a); }
+  Expr VisitExpr_(const prim::EQNode* op) override { return Make<prim::EQ>(op->a, op->b); }
+  Expr VisitExpr_(const prim::NENode* op) override { return Make<prim::NE>(op->a, op->b); }
+  Expr VisitExpr_(const prim::LTNode* op) override { return Make<prim::LT>(op->a, op->b); }
+  Expr VisitExpr_(const prim::LENode* op) override { return Make<prim::LE>(op->a, op->b); }
+  Expr VisitExpr_(const prim::GTNode* op) override { return Make<prim::LT>(op->b, op->a); }
+  Expr VisitExpr_(const prim::GENode* op) override { return Make<prim::LE>(op->b, op->a); }
 
  private:
   template <class T>
   PrimExpr Make(const PrimExpr& a, const PrimExpr& b) {
     // rewrite LT to LE for ints
-    if (std::is_same<T, LT>::value && (a.dtype().is_int() || a.dtype().is_uint())) {
-      return LE(analyzer_.Simplify(a - b + 1), make_zero(a.dtype()));
+    PrimType a_ty = a.ty();
+    if (std::is_same<T, prim::LT>::value &&
+        (a_ty.code() == DLDataTypeCode::kDLInt || a_ty.code() == DLDataTypeCode::kDLUInt)) {
+      return prim::LE(analyzer_->Simplify(a - b + 1), IntImm(a.ty(), 0));
     }
-    return T(analyzer_.Simplify(a - b), make_zero(a.dtype()));
+    return T(analyzer_->Simplify(a - b), IntImm(a.ty(), 0));
   }
   arith::Analyzer analyzer_;
 };
 
 void AddInequality(std::vector<PrimExpr>* inequality_set, const PrimExpr& new_ineq,
-                   Analyzer* analyzer) {
+                   AnalyzerObj* analyzer) {
   if (analyzer->CanProve(new_ineq) ||
       std::find_if(inequality_set->begin(), inequality_set->end(), [&](const PrimExpr& e) {
         return ffi::StructuralEqual()(e, new_ineq);
@@ -109,9 +111,9 @@ void AddInequality(std::vector<PrimExpr>* inequality_set, const PrimExpr& new_in
     // or has already been added
     return;
   }
-  if (const LENode* new_le = new_ineq.as<LENode>()) {
+  if (const prim::LENode* new_le = new_ineq.as<prim::LENode>()) {
     for (auto iter = inequality_set->begin(); iter != inequality_set->end();) {
-      const LENode* le = iter->as<LENode>();
+      const prim::LENode* le = iter->as<prim::LENode>();
       if (le && analyzer->CanProve(new_le->a - le->a <= 0)) {
         return;
       } else if (le && analyzer->CanProve(le->a - new_le->a <= 0)) {
@@ -125,14 +127,15 @@ void AddInequality(std::vector<PrimExpr>* inequality_set, const PrimExpr& new_in
   inequality_set->push_back(new_ineq);
 }
 
-void ClassifyByPolarity(const Var& var, const std::vector<PrimExpr>& current_ineq_set,
+void ClassifyByPolarity(const PrimVar& var, const std::vector<PrimExpr>& current_ineq_set,
                         std::vector<PrimExpr>* next_ineq_set, std::vector<PrimExpr>* rest,
                         std::vector<std::pair<int64_t, PrimExpr>>* coef_pos,
-                        std::vector<std::pair<int64_t, PrimExpr>>* coef_neg, Analyzer* analyzer) {
+                        std::vector<std::pair<int64_t, PrimExpr>>* coef_neg,
+                        AnalyzerObj* analyzer) {
   // Take formulas from current_ineq_set and classify them according to polarity wrt var
   // and store to coef_pos and coef_neg respectively.
   for (const PrimExpr& ineq : current_ineq_set) {
-    if (const LENode* le = ineq.as<LENode>()) {
+    if (const prim::LENode* le = ineq.as<prim::LENode>()) {
       ffi::Array<PrimExpr> coef = arith::DetectLinearEquation(le->a, {var});
       if (!coef.empty() && is_const_int(coef[0])) {
         int64_t coef0 = *as_const_int(coef[0]);
@@ -146,7 +149,7 @@ void ClassifyByPolarity(const Var& var, const std::vector<PrimExpr>& current_ine
         }
         continue;
       }
-    } else if (const EQNode* eq = ineq.as<EQNode>()) {
+    } else if (const prim::EQNode* eq = ineq.as<prim::EQNode>()) {
       ffi::Array<PrimExpr> coef = arith::DetectLinearEquation(eq->a, {var});
       if (!coef.empty() && is_const_int(coef[0])) {
         int64_t coef0 = *as_const_int(coef[0]);
@@ -188,7 +191,7 @@ void MoveEquality(std::vector<PrimExpr>* upper_bounds, std::vector<PrimExpr>* lo
 
 PartialSolvedInequalities SolveLinearInequalities(const IntConstraints& system_to_solve) {
   arith::Analyzer analyzer;
-  analyzer.Bind(system_to_solve->ranges);
+  analyzer->Bind(system_to_solve->ranges);
 
   // The algorithm consists in doing the following things for each variable v
   // - Take formulas from `current_ineq_set_to_solve` and
@@ -214,12 +217,13 @@ PartialSolvedInequalities SolveLinearInequalities(const IntConstraints& system_t
   // Simplify each inequality into the form `expr <= 0` and add to current formulas
   for (const PrimExpr& ineq : system_to_solve->relations) {
     AddInequality(&current_ineq_set_to_solve,
-                  NormalizeComparisons()(analyzer.Simplify(ineq, kSimplifyRewriteCanonicalRewrite)),
-                  &analyzer);
+                  NormalizeComparisons()(analyzer->Simplify(ineq, kSimplifyRewriteCanonicalRewrite))
+                      .as_or_throw<PrimExpr>(),
+                  analyzer.get());
   }
 
   ffi::Map<Var, IntGroupBounds> res_bounds;
-  for (const Var& v : system_to_solve->variables) {
+  for (const PrimVar& v : system_to_solve->variables) {
     TVM_FFI_ICHECK(!res_bounds.count(v))
         << "Variable " << v
         << " appears more than one time in the `variables` which might be a bug";
@@ -231,32 +235,34 @@ PartialSolvedInequalities SolveLinearInequalities(const IntConstraints& system_t
     // Add bounds from vranges
     if (system_to_solve->ranges.count(v)) {
       const Range& range = system_to_solve->ranges[v];
-      PrimExpr range_lbound = analyzer.Simplify(range->min, kSimplifyRewriteCanonicalRewrite);
+      PrimExpr range_lbound = analyzer->Simplify(range->min, kSimplifyRewriteCanonicalRewrite);
       PrimExpr range_ubound =
-          analyzer.Simplify(range->min + range->extent - 1, kSimplifyRewriteCanonicalRewrite);
+          analyzer->Simplify(range->min + range->extent - 1, kSimplifyRewriteCanonicalRewrite);
       coef_neg.push_back({-1, range_lbound});
       coef_pos.push_back({1, -range_ubound});
     }
 
     ClassifyByPolarity(v, current_ineq_set_to_solve, &next_ineq_set_to_solve, &rest, &coef_pos,
-                       &coef_neg, &analyzer);
+                       &coef_neg, analyzer.get());
 
     // Combine each positive inequality with each negative one (by adding them together)
     int64_t gcd_x, gcd_y;
     for (const auto& pos : coef_pos) {
       for (const auto& neg : coef_neg) {
         auto first_gcd = ExtendedEuclidean(pos.first, -neg.first, &gcd_x, &gcd_y);
-        PrimExpr c_pos = make_const(v.dtype(), neg.first / first_gcd);
-        PrimExpr c_neg = make_const(v.dtype(), pos.first / first_gcd);
+        PrimType v_ty = v.ty();
+        PrimExpr c_pos = MakeConst(v_ty, neg.first / first_gcd);
+        PrimExpr c_neg = IntImm(v_ty, pos.first / first_gcd);
         // eliminate the current variable
         PrimExpr new_lhs = c_neg * neg.second - c_pos * pos.second;
-        PrimExpr new_ineq = LE(new_lhs, make_zero(pos.second.dtype()));
+        PrimExpr new_ineq = prim::LE(new_lhs, IntImm(pos.second.ty(), 0));
         // we need rewrite_simplify -> canonical_simplify -> rewrite_simplify
         // to help simplify things like (((y + 10) - (-1*(y - 20))) <= 0) => y - 5 <= 0
         // with steps = 2 it's (y*2) - 10 <= 0
         new_ineq =
-            NormalizeComparisons()(analyzer.Simplify(new_ineq, kSimplifyRewriteCanonicalRewrite));
-        AddInequality(&next_ineq_set_to_solve, new_ineq, &analyzer);
+            NormalizeComparisons()(analyzer->Simplify(new_ineq, kSimplifyRewriteCanonicalRewrite))
+                .as_or_throw<PrimExpr>();
+        AddInequality(&next_ineq_set_to_solve, new_ineq, analyzer.get());
       }
     }
 
@@ -279,18 +285,18 @@ PartialSolvedInequalities SolveLinearInequalities(const IntConstraints& system_t
     lower_bounds.reserve(coef_neg.size());
 
     for (const auto& pos : coef_pos) {
-      PrimExpr bound = make_const(v.dtype(), -coef_lcm / pos.first) * pos.second;
-      bound = analyzer.Simplify(bound, kSimplifyRewriteCanonicalRewrite);
+      PrimExpr bound = MakeConst(v.ty(), -coef_lcm / pos.first) * pos.second;
+      bound = analyzer->Simplify(bound, kSimplifyRewriteCanonicalRewrite);
       // Don't add if any of the existing bounds is better
       if (std::any_of(upper_bounds.begin(), upper_bounds.end(),
                       [&bound, &analyzer](const PrimExpr& o) {
-                        return analyzer.CanProve(o - bound <= 0);
+                        return analyzer->CanProve(o - bound <= 0);
                       })) {
         continue;
       }
       // Erase all worse bounds
       for (auto iter = upper_bounds.begin(); iter != upper_bounds.end();) {
-        if (analyzer.CanProve(*iter - bound >= 0)) {
+        if (analyzer->CanProve(*iter - bound >= 0)) {
           iter = upper_bounds.erase(iter);
         } else {
           ++iter;
@@ -300,18 +306,18 @@ PartialSolvedInequalities SolveLinearInequalities(const IntConstraints& system_t
       upper_bounds.push_back(bound);
     }
     for (const auto& neg : coef_neg) {
-      PrimExpr bound = make_const(v.dtype(), -coef_lcm / neg.first) * neg.second;
-      bound = analyzer.Simplify(bound, kSimplifyRewriteCanonicalRewrite);
+      PrimExpr bound = MakeConst(v.ty(), -coef_lcm / neg.first) * neg.second;
+      bound = analyzer->Simplify(bound, kSimplifyRewriteCanonicalRewrite);
       // Don't add if any of the existing bounds is better
       if (std::any_of(lower_bounds.begin(), lower_bounds.end(),
                       [&bound, &analyzer](const PrimExpr& o) {
-                        return analyzer.CanProve(o - bound >= 0);
+                        return analyzer->CanProve(o - bound >= 0);
                       })) {
         continue;
       }
       // Erase all worse bounds
       for (auto iter = lower_bounds.begin(); iter != lower_bounds.end();) {
-        if (analyzer.CanProve(*iter - bound <= 0)) {
+        if (analyzer->CanProve(*iter - bound <= 0)) {
           iter = lower_bounds.erase(iter);
         } else {
           ++iter;
@@ -328,7 +334,7 @@ PartialSolvedInequalities SolveLinearInequalities(const IntConstraints& system_t
     std::sort(equal_list.begin(), equal_list.end(), ExprLess());
 
     // Write it to the result.
-    IntGroupBounds bnds(make_const(v.dtype(), coef_lcm),
+    IntGroupBounds bnds(MakeConst(v->ty.as_or_throw<PrimType>(), coef_lcm),
                         ffi::Array<PrimExpr>(lower_bounds.begin(), lower_bounds.end()),
                         ffi::Array<PrimExpr>(equal_list.begin(), equal_list.end()),
                         ffi::Array<PrimExpr>(upper_bounds.begin(), upper_bounds.end()));
@@ -340,10 +346,10 @@ PartialSolvedInequalities SolveLinearInequalities(const IntConstraints& system_t
   // Everything that is left goes to res.relations
   ffi::Array<PrimExpr> other_conditions;
   for (const PrimExpr& e : current_ineq_set_to_solve) {
-    PrimExpr e_simp = analyzer.Simplify(e, kSimplifyRewriteCanonicalRewrite);
+    PrimExpr e_simp = analyzer->Simplify(e, kSimplifyRewriteCanonicalRewrite);
     if (is_const_int(e_simp, 0)) {
       // contradiction detected
-      other_conditions = {const_false()};
+      other_conditions = {IntImm::Bool(false)};
       break;
     } else if (is_const_int(e_simp, 1)) {
       continue;
@@ -385,9 +391,9 @@ IntConstraints SolveInequalitiesToRange(const IntConstraints& inequalities) {
   // This order is needed to compute new ranges.
   for (auto it = inequalities->variables.rbegin(); it != inequalities->variables.rend(); ++it) {
     arith::Analyzer analyzer;
-    analyzer.Bind(vranges);
+    analyzer->Bind(vranges);
 
-    const Var& var = *it;
+    const PrimVar& var = *it;
     TVM_FFI_ICHECK(solved_bounds.count(var));
     auto bnd = solved_bounds[var];
     if (is_one(bnd->coef) && !bnd->equal.empty()) {
@@ -397,7 +403,7 @@ IntConstraints SolveInequalitiesToRange(const IntConstraints& inequalities) {
       // The MSVC compiler optimization must be disabled for the expression `bnd->equal[0]` which
       // triggers an internal compiler error.
       Range best_range(bnd->equal[0],
-                       analyzer.Simplify(bnd->equal[0] + 1, kSimplifyRewriteCanonicalRewrite));
+                       analyzer->Simplify(bnd->equal[0] + 1, kSimplifyRewriteCanonicalRewrite));
       res_ranges.Set(var, best_range);
       vranges.Set(var, best_range);
     } else {
@@ -408,10 +414,10 @@ IntConstraints SolveInequalitiesToRange(const IntConstraints& inequalities) {
       auto best_range = bnd.FindBestRange(vranges);
 
       if (best_range.defined()) {
-        if (analyzer.CanProveGreaterEqual(-best_range->extent, 0)) {
+        if (analyzer->CanProveGreaterEqual(-best_range->extent, 0)) {
           // range.extent <= 0 implies the input inequality system is unsolvable
           return IntConstraints(/*variables=*/{}, /*ranges=*/{},
-                                /*relations=*/{tirx::make_zero(DataType::Bool())});
+                                /*relations=*/{IntImm::Bool(false)});
         }
         res_ranges.Set(var, best_range);
         vranges.Set(var, best_range);
@@ -421,10 +427,10 @@ IntConstraints SolveInequalitiesToRange(const IntConstraints& inequalities) {
 
   // Add the original conditions to the resulting conditions
   arith::Analyzer analyzer;
-  analyzer.Bind(vranges);
+  analyzer->Bind(vranges);
   for (const PrimExpr& old_cond :
        AsConditions(inequalities->variables, solved_bounds, solved_other_relations)) {
-    if (!analyzer.CanProve(old_cond)) {
+    if (!analyzer->CanProve(old_cond)) {
       // those not represented in vranges (res_ranges)
       res_relations.push_back(old_cond);
     }
@@ -451,7 +457,7 @@ IntConstraintsTransform SolveInequalitiesDeskewRange(const IntConstraints& inequ
 
   ffi::Map<Var, PrimExpr> res_src_to_dst;
   ffi::Map<Var, PrimExpr> res_dst_to_src;
-  ffi::Array<Var> res_variables;
+  ffi::Array<PrimVar> res_variables;
   ffi::Array<PrimExpr> res_relations;
 
   // this keeps being updated during determining the range of each variable.
@@ -459,12 +465,12 @@ IntConstraintsTransform SolveInequalitiesDeskewRange(const IntConstraints& inequ
   for (std::pair<Var, Range> vr : inequalities->ranges) {
     vranges.Set(vr.first, vr.second);
   }
-  analyzer.Bind(vranges);
+  analyzer->Bind(vranges);
 
   // We process variables in the reverse direction to start with the most independent one.
   // This order is needed to compute new ranges.
   for (auto it = inequalities->variables.rbegin(); it != inequalities->variables.rend(); ++it) {
-    const Var& var = *it;
+    const PrimVar& var = *it;
     auto bnd = solved_bounds[var];
     // Note that we replace old vars with new ones
     bnd = bnd.Substitute(res_src_to_dst);
@@ -482,37 +488,38 @@ IntConstraintsTransform SolveInequalitiesDeskewRange(const IntConstraints& inequ
 
       auto best_range = bnd.FindBestRange(vranges);
 
-      Var new_var = var.copy_with_suffix(".shifted");
+      PrimVar new_var = var.CopyWithSuffix(".shifted");
       if (!best_range.defined()) {
-        res_src_to_dst.Set(var, var);
-        res_dst_to_src.Set(var, var);
+        res_src_to_dst.Set(var, var.as_or_throw<PrimExpr>());
+        res_dst_to_src.Set(var, var.as_or_throw<PrimExpr>());
         res_variables.push_back(var);
       } else if (is_const_int(best_range->extent, 1)) {
         // Don't create an itervar, just replace it everywhere with its min
         res_src_to_dst.Set(var, best_range->min);
-      } else if (analyzer.CanProveGreaterEqual(-best_range->extent, 0)) {
+      } else if (analyzer->CanProveGreaterEqual(-best_range->extent, 0)) {
         // range.extent <= 0 implies the input inequality system is unsolvable
         return IntConstraintsTransform(inequalities,
                                        IntConstraints(
                                            /*variables=*/{},
                                            /*ranges=*/{},
-                                           /*relations=*/{tirx::make_zero(DataType::Bool())}),
+                                           /*relations=*/{IntImm::Bool(false)}),
                                        {}, {});
       } else {
         // created new_var starts from 0
-        res_src_to_dst.Set(var, new_var + best_range->min);
+        res_src_to_dst.Set(var, new_var.as_or_throw<PrimExpr>() + best_range->min);
         // Note that we are substituting old with new, so best_range contains new var,
         // that is we have to substitute new with old in best_range here
         res_dst_to_src.Set(new_var,
-                           analyzer.Simplify(var - Substitute(best_range->min, res_dst_to_src)));
+                           analyzer->Simplify(var.as_or_throw<PrimExpr>() -
+                                              Substitute(best_range->min, res_dst_to_src)));
 
         // Add the new var to the resulting axis
-        auto range = Range(make_zero(new_var.dtype()), best_range->extent);
+        auto range = Range(IntImm(new_var->ty.as_or_throw<PrimType>(), 0), best_range->extent);
         res_variables.push_back(new_var);
         res_ranges.Set(new_var, range);
 
         vranges.Set(new_var, range);
-        analyzer.Bind(new_var, range);
+        analyzer->Bind(new_var, range);
       }
     }
   }
@@ -520,7 +527,7 @@ IntConstraintsTransform SolveInequalitiesDeskewRange(const IntConstraints& inequ
   // Add the original conditions (with variables substituted) to the resulting conditions
   for (const PrimExpr& old_cond :
        AsConditions(inequalities->variables, solved_bounds, solved_other_relations)) {
-    PrimExpr new_cond = analyzer.Simplify(Substitute(old_cond, res_src_to_dst));
+    PrimExpr new_cond = analyzer->Simplify(Substitute(old_cond, res_src_to_dst));
     if (!is_const_int(new_cond, 1)) {
       // those not represented in vranges (res_ranges)
       res_relations.push_back(new_cond);
@@ -528,7 +535,7 @@ IntConstraintsTransform SolveInequalitiesDeskewRange(const IntConstraints& inequ
   }
 
   // Reverse the axis so that it matches the order of the original variables
-  res_variables = ffi::Array<Var>(res_variables.rbegin(), res_variables.rend());
+  res_variables = ffi::Array<PrimVar>(res_variables.rbegin(), res_variables.rend());
 
   IntConstraints new_inequalities(res_variables, res_ranges, res_relations);
   IntConstraintsTransform transform(inequalities, new_inequalities, res_src_to_dst, res_dst_to_src);
@@ -547,7 +554,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                       problem = args[0].cast<IntConstraints>();
                       ret_ineq = SolveLinearInequalities(problem);
                     } else if (args.size() == 3) {
-                      problem = IntConstraints(args[0].cast<ffi::Array<Var>>(),
+                      problem = IntConstraints(args[0].cast<ffi::Array<PrimVar>>(),
                                                args[1].cast<ffi::Map<Var, Range>>(),
                                                args[2].cast<ffi::Array<PrimExpr>>());
                       ret_ineq = SolveLinearInequalities(problem);
@@ -564,7 +571,8 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                       *ret = SolveInequalitiesToRange(args[0].cast<IntConstraints>());
                     } else if (args.size() == 3) {
                       auto opt_map = args[1].cast<ffi::Optional<ffi::Map<Var, Range>>>();
-                      IntConstraints problem(args[0].cast<ffi::Array<Var>>(), opt_map.value_or({}),
+                      IntConstraints problem(args[0].cast<ffi::Array<PrimVar>>(),
+                                             opt_map.value_or({}),
                                              args[2].cast<ffi::Array<PrimExpr>>());
                       *ret = SolveInequalitiesToRange(problem);
                     } else {
@@ -578,7 +586,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
           *ret = SolveInequalitiesDeskewRange(args[0].cast<IntConstraints>());
         } else if (args.size() == 3) {
           auto opt_map = args[1].cast<ffi::Optional<ffi::Map<Var, Range>>>();
-          IntConstraints problem(args[0].cast<ffi::Array<Var>>(), opt_map.value_or({}),
+          IntConstraints problem(args[0].cast<ffi::Array<PrimVar>>(), opt_map.value_or({}),
                                  args[2].cast<ffi::Array<PrimExpr>>());
           *ret = SolveInequalitiesDeskewRange(problem);
         } else {

@@ -26,10 +26,10 @@ TEST(Pattern, Basic) {
   using namespace tvm;
   using namespace tvm::tirx;
   using namespace tvm::arith;
-  tvm::tirx::Var x("x"), y("y"), z("z");
-  PrimExpr scalable_lanes = Mul(Call(DataType::Int(32), builtin::vscale(), {}), 4);
+  tvm::tirx::PrimVar x("x"), y("y"), z("z");
+  PrimExpr scalable_lanes = prim::Mul(Call(PrimType::Int(32), prim::builtin::vscale(), {}), 4);
   arith::PVar<PrimExpr> px, py, pz;
-  arith::PVar<DataType> pt;
+  arith::PVar<DLDataType> pt;
   arith::PVar<PrimExpr> planes;
   arith::PCallExpr<PVscaleOp> vscale;
 
@@ -68,7 +68,7 @@ TEST(Pattern, Basic) {
   TVM_FFI_ICHECK((px >= py && px < pz).Match(x >= y && x < z));
   TVM_FFI_ICHECK((!(px > py || px != py)).Match(!(x > y || x != y)));
   {
-    TVM_FFI_ICHECK(select(px >= pz, py, py + pz).Match(tirx::Select((x + 1) >= 1, y, y + 1)));
+    TVM_FFI_ICHECK(select(px >= pz, py, py + pz).Match(prim::Select((x + 1) >= 1, y, y + 1)));
     TVM_FFI_ICHECK(tirx::ExprDeepEqual()(px.Eval(), x + 1));
   }
   // bit intrinsics
@@ -84,13 +84,13 @@ TEST(Pattern, Basic) {
   TVM_FFI_ICHECK((px - (~(py | (px * pz)))).Match(x - (~(2 | (x * 2)))));
   // select
   {
-    TVM_FFI_ICHECK(select(px > pz, py, py + pz).Match(tirx::Select(x > 1, y, y + 1)));
+    TVM_FFI_ICHECK(select(px > pz, py, py + pz).Match(prim::Select(x > 1, y, y + 1)));
     TVM_FFI_ICHECK(is_const_int(pz.Eval(), 1));
   }
-  TVM_FFI_ICHECK(!select(px > pz, py, py + pz).Match(tirx::Select(x > 2, y, y + 1)));
-  TVM_FFI_ICHECK(!select(px > pz, py, py).Match(tirx::Select(x > 2, y, y + 1)));
+  TVM_FFI_ICHECK(!select(px > pz, py, py + pz).Match(prim::Select(x > 2, y, y + 1)));
+  TVM_FFI_ICHECK(!select(px > pz, py, py).Match(prim::Select(x > 2, y, y + 1)));
   {
-    TVM_FFI_ICHECK(select(px, py, pz).Match(tirx::Select(x > 2, y, y + 1)));
+    TVM_FFI_ICHECK(select(px, py, pz).Match(prim::Select(x > 2, y, y + 1)));
     TVM_FFI_ICHECK(tirx::ExprDeepEqual()(pz.Eval(), y + 1));
   }
   // if_then_else
@@ -100,38 +100,38 @@ TEST(Pattern, Basic) {
   }
   // cast pattern
   {
-    TVM_FFI_ICHECK(
-        !cast(PConst<DataType>(DataType::Int(32)), px).Match(tirx::Cast(DataType::Float(64), x)));
-    TVM_FFI_ICHECK(cast(pt, px).Match(tirx::Cast(DataType::Float(64), x)));
-    TVM_FFI_ICHECK(pt.Eval() == DataType::Float(64));
+    TVM_FFI_ICHECK(!cast(PConst<DLDataType>(DLDataType{kDLInt, 32, 1}), px)
+                        .Match(prim::Cast(PrimType::Float(64), x)));
+    TVM_FFI_ICHECK(cast(pt, px).Match(prim::Cast(PrimType::Float(64), x)));
+    TVM_FFI_ICHECK((pt.Eval() == DLDataType{kDLFloat, 64, 1}));
     auto zz = cast(pt, px).Eval();
     TVM_FFI_ICHECK(
         (cast(pt, px) - cast(pt, py))
-            .Match(tirx::Cast(DataType::Float(64), x) - tirx::Cast(DataType::Int(64), x)));
-    auto expr = tirx::Cast(DataType::Int(32), tirx::Cast(DataType::Float(64), x));
+            .Match(prim::Cast(PrimType::Float(64), x) - prim::Cast(PrimType::Int(64), x)));
+    auto expr = prim::Cast(PrimType::Int(32), prim::Cast(PrimType::Float(64), x));
     TVM_FFI_ICHECK(!(cast(pt, cast(pt, px))).Match(expr));
   }
   // ramp pattern
   {
-    TVM_FFI_ICHECK(ramp(px, PConst<PrimExpr>(1), planes).Match(tirx::Ramp(x, 1, 10)));
+    TVM_FFI_ICHECK(ramp(px, PConst<PrimExpr>(1), planes).Match(prim::Ramp(x, 1, 10)));
     TVM_FFI_ICHECK(planes.Eval().as<IntImmNode>()->value == 10);
-    TVM_FFI_ICHECK(ramp(px, PConst<PrimExpr>(1), planes).Match(tirx::Ramp(x, 1, scalable_lanes)));
+    TVM_FFI_ICHECK(ramp(px, PConst<PrimExpr>(1), planes).Match(prim::Ramp(x, 1, scalable_lanes)));
     TVM_FFI_ICHECK((vscale * PConst<PrimExpr>(4)).Match(planes.Eval()));
-    TVM_FFI_ICHECK(!ramp(px, PConst<PrimExpr>(1), planes).Match(tirx::Ramp(x, 2, 10)));
+    TVM_FFI_ICHECK(!ramp(px, PConst<PrimExpr>(1), planes).Match(prim::Ramp(x, 2, 10)));
   }
   // broadcast pattern
   {
-    TVM_FFI_ICHECK(broadcast(px, planes).Match(tirx::Broadcast(x, 10)));
+    TVM_FFI_ICHECK(broadcast(px, planes).Match(prim::Broadcast(x, 10)));
     TVM_FFI_ICHECK(planes.Eval().as<IntImmNode>()->value == 10);
-    TVM_FFI_ICHECK(broadcast(px * py, planes).Match(tirx::Broadcast(x * 10, 10)));
-    TVM_FFI_ICHECK(broadcast(px, planes).Match(tirx::Broadcast(x, scalable_lanes)));
+    TVM_FFI_ICHECK(broadcast(px * py, planes).Match(prim::Broadcast(x * 10, 10)));
+    TVM_FFI_ICHECK(broadcast(px, planes).Match(prim::Broadcast(x, scalable_lanes)));
     TVM_FFI_ICHECK((vscale * PConst<PrimExpr>(4)).Match(planes.Eval()));
   }
 }
 
 TEST(Pattern, IntImm) {
   using namespace tvm;
-  tirx::Var tx, ty;
+  tirx::PrimVar tx("tx"), ty("ty");
   arith::PVar<IntImm> c;
   arith::PVar<tirx::Var> v;
   {
@@ -150,21 +150,21 @@ TEST(Pattern, IntImm) {
 TEST(Pattern, MatchWithType) {
   using namespace tvm;
   // match expr with specified dtype
-  arith::PVarWithDataType<PrimExpr, arith::PConst<DataType>> pat(DataType::Float(32));
-  tirx::Var x("x", DataType::Float(32));
-  tirx::Var y("y", DataType::Float(32));
-  tirx::Var x_int("x", DataType::Int(32));
-  tirx::Var y_int("y", DataType::Int(32));
+  arith::PVarWithDataType<PrimExpr, arith::PConst<DLDataType>> pat(DLDataType{kDLFloat, 32, 1});
+  tirx::PrimVar x("x", PrimType::Float(32));
+  tirx::PrimVar y("y", PrimType::Float(32));
+  tirx::PrimVar x_int("x", PrimType::Int(32));
+  tirx::PrimVar y_int("y", PrimType::Int(32));
   TVM_FFI_ICHECK(pat.Match(x + y * 2.0f));
   TVM_FFI_ICHECK(!pat.Match(x_int + y_int * 2));
 
   // match vectorized expr with specified element dtype
-  arith::PVecDataType vec_ty(DataType::Float(32));
+  arith::PVecDataType vec_ty(DLDataType{kDLFloat, 32, 1});
   arith::PVarWithDataType<PrimExpr, arith::PVecDataType> vpat(vec_ty);
-  tirx::Var vx = tirx::Var("x", DataType::Float(32, 8));
-  tirx::Var vy("y", DataType::Float(32, 8));
-  tirx::Var vx_int("x", DataType::Int(32, 8));
-  tirx::Var vy_int("y", DataType::Int(32, 8));
-  TVM_FFI_ICHECK(vpat.Match(vx + vy * tirx::Broadcast(2.0f, 8)));
-  TVM_FFI_ICHECK(!vpat.Match(vx_int + vy_int * tirx::Broadcast(2, 8)));
+  tirx::PrimVar vx("x", PrimType::Float(32, 8));
+  tirx::PrimVar vy("y", PrimType::Float(32, 8));
+  tirx::PrimVar vx_int("x", PrimType::Int(32, 8));
+  tirx::PrimVar vy_int("y", PrimType::Int(32, 8));
+  TVM_FFI_ICHECK(vpat.Match(vx + vy * prim::Broadcast(2.0f, 8)));
+  TVM_FFI_ICHECK(!vpat.Match(vx_int + vy_int * prim::Broadcast(2, 8)));
 }

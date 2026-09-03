@@ -27,7 +27,7 @@
 #ifndef TVM_TIR_TRANSFORM_REPLACE_SELECTED_EXPR_H_
 #define TVM_TIR_TRANSFORM_REPLACE_SELECTED_EXPR_H_
 
-#include <tvm/tirx/expr.h>
+#include <tvm/ir/prim/expr.h>
 #include <tvm/tirx/expr_functor.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>  // For the class StmtExprMutator
@@ -57,7 +57,7 @@ class ReplaceSelectedExpr : public StmtExprMutator {
                       const PrimExpr& new_expr,
                       std::function<bool(const PrimExpr&)> can_replace_inside);
 
-  PrimExpr VisitExpr(const PrimExpr& expr) override;
+  Expr VisitExpr(const Expr& expr) override;
 
  private:
   // The predicate used for selecting what will be replaced

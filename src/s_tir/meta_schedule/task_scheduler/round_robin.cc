@@ -22,6 +22,7 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 namespace meta_schedule {
 
 /*! \brief The round-robin style task scheduler. */
@@ -47,7 +48,7 @@ class RoundRobinNode final : public TaskSchedulerNode {
       task_id = (task_id + 1) % n_tasks;
       TaskRecordNode* task = this->tasks_[task_id].get();
       if (!task->is_terminated) {
-        if (task->runner_futures.defined()) {
+        if (task->runner_futures.has_value()) {
           JoinRunningTask(task_id);
         }
         return task_id;

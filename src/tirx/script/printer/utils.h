@@ -16,23 +16,26 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-#ifndef TVM_TIRX_SCRIPT_PRINTER_UTILS_H_
-#define TVM_TIRX_SCRIPT_PRINTER_UTILS_H_
+#ifndef TVM_SCRIPT_PRINTER_TIR_UTILS_H_
+#define TVM_SCRIPT_PRINTER_TIR_UTILS_H_
 
-#include <tvm/ffi/cast.h>
+#include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/prim/expr.h>
 #include <tvm/script/printer/ir_docsifier.h>
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/buffer.h>
-#include <tvm/tirx/expr.h>
+#include <tvm/tirx/exec_scope.h>
 #include <tvm/tirx/function.h>
 #include <tvm/tirx/index_map.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/tile_primitive.h>
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,6 +44,8 @@
 namespace tvm {
 namespace script {
 namespace printer {
+
+using tvm::ffi::StructuralEqual;
 
 /*! \brief A printer frame for TIR fragment */
 class TIRFrameNode : public FrameNode {
@@ -86,7 +91,7 @@ inline ExprDoc DefineVar(const tirx::Var& var, const Frame& frame, const IRDocsi
   if (ffi::Optional<ExprDoc> doc = d->GetVarDoc(var)) {
     return doc.value();
   }
-  return d->Define(var, frame, var->name_hint.empty() ? "v" : var->name_hint);
+  return d->Define(var, frame, var->name.empty() ? "v" : var->name);
 }
 
 /*!
@@ -97,8 +102,8 @@ inline ExprDoc DefineVar(const tirx::Var& var, const Frame& frame, const IRDocsi
  * \param d The IRDocsifier
  * \return The IdDoc corresponding to the buffer
  */
-inline IdDoc DefineBuffer(const tirx::Buffer& buffer, const Frame& frame, const IRDocsifier& d) {
-  return d->Define(buffer, frame, buffer->name.empty() ? "buffer" : buffer->name);
+inline IdDoc DefineBuffer(const tirx::BufferVar& buffer, const Frame& frame, const IRDocsifier& d) {
+  return d->Define(buffer, frame, buffer.name().empty() ? "buffer" : buffer.name());
 }
 
 /*!
@@ -111,15 +116,76 @@ inline IdDoc DefineBuffer(const tirx::Buffer& buffer, const Frame& frame, const 
 inline void AsDocBody(const tirx::Stmt& stmt, AccessPath p, TIRFrameNode* f, const IRDocsifier& d) {
   if (const auto* seq_stmt = stmt.as<tirx::SeqStmtNode>()) {
     ffi::Array<tirx::Stmt> body = seq_stmt->seq;
-    for (int i = 0, n = body.size(); i < n; ++i) {
-      f->allow_concise_scoping = (i == n - 1);
-      Doc doc = d->AsDoc(body[i], p->Attr("seq")->ArrayItem(i));
+    auto value_refs_buffer = [](const PrimExpr& value, const tirx::BufferVar& buffer) {
+      bool found = false;
+      tirx::PostOrderVisit(value, [&](const ffi::ObjectRef& node) {
+        if (const auto* load = node.as<TensorLoadNode>()) {
+          if (load->source.as_or_throw<tvm::tirx::BufferVar>().same_as(buffer)) {
+            found = true;
+          }
+        } else if (const auto* call = node.as<CallNode>()) {
+          if (call->op.same_as(tirx::builtin::masked_load()) && !call->args.empty()) {
+            if (auto var = call->args[0].as<Var>(); var && var.value().same_as(buffer.var())) {
+              found = true;
+            }
+          }
+        }
+      });
+      return found;
+    };
+
+    for (int i = 0, n = body.size(); i < n;) {
+      int consumed = 1;
+      AccessPath item_p = p->Attr("seq")->ArrayItem(i);
+      Doc doc{ffi::UnsafeInit()};
+
+      const auto* alloc = body[i].as<tirx::AllocBufferNode>();
+      if (d->cfg->syntax_sugar && alloc != nullptr && alloc->buffer.IsScalar(true) && i + 1 < n) {
+        const auto* store = body[i + 1].as<tirx::BufferStoreNode>();
+        bool can_merge_init = store != nullptr && store->buffer.same_as(alloc->buffer) &&
+                              store->indices.size() == 1 && tirx::is_zero(store->indices[0]) &&
+                              !value_refs_buffer(store->value, alloc->buffer);
+        if (can_merge_init) {
+          Doc alloc_doc = d->AsDoc(body[i], item_p);
+          if (const auto* assign = alloc_doc.as<AssignDocNode>()) {
+            if (assign->annotation.has_value() && !assign->rhs.has_value()) {
+              ExprDoc init_rhs =
+                  d->AsDoc<ExprDoc>(store->value, p->Attr("seq")->ArrayItem(i + 1)->Attr("value"));
+              auto fused = AssignDoc(assign->lhs, init_rhs, assign->annotation);
+              // Preserve comments that obj_to_annotate attached to either the
+              // AllocBuffer (alloc_doc) or the BufferStore source, since the
+              // user only sees the single fused line.
+              ffi::Optional<ffi::String> merged_comment = assign->comment;
+              if (d->cfg->obj_to_annotate.count(body[i + 1])) {
+                ffi::String store_comment = d->cfg->obj_to_annotate.at(body[i + 1]);
+                merged_comment = merged_comment.has_value()
+                                     ? merged_comment.value() + "\n" + store_comment
+                                     : store_comment;
+              }
+              fused->comment = merged_comment;
+              doc = fused;
+              consumed = 2;
+            } else {
+              doc = alloc_doc;
+            }
+          } else {
+            doc = alloc_doc;
+          }
+        } else {
+          doc = d->AsDoc(body[i], item_p);
+        }
+      } else {
+        doc = d->AsDoc(body[i], item_p);
+      }
+
+      f->allow_concise_scoping = (i + consumed >= n);
       doc->source_paths.push_back(p);
       if (const auto* block = doc.as<StmtBlockDocNode>()) {
         f->stmts.insert(f->stmts.end(), block->stmts.begin(), block->stmts.end());
       } else {
-        f->stmts.push_back(Downcast<StmtDoc>(doc));
+        f->stmts.push_back(doc.as_or_throw<StmtDoc>());
       }
+      i += consumed;
     }
   } else {
     f->allow_concise_scoping = true;
@@ -127,9 +193,36 @@ inline void AsDocBody(const tirx::Stmt& stmt, AccessPath p, TIRFrameNode* f, con
     if (const auto* block = doc.as<StmtBlockDocNode>()) {
       f->stmts.insert(f->stmts.end(), block->stmts.begin(), block->stmts.end());
     } else {
-      f->stmts.push_back(Downcast<StmtDoc>(doc));
+      f->stmts.push_back(doc.as_or_throw<StmtDoc>());
     }
   }
+}
+
+inline ffi::String ScopeIdApiName(const tirx::ScopeBinding& binding) {
+  auto [parent, cur] = tirx::ScopeBindingToStringPair(binding);
+  if (parent == "kernel" && cur == "cluster") {
+    return "cluster_id";
+  } else if (parent == "kernel" && cur == "cta") {
+    return "cta_id";
+  } else if (parent == "cluster" && cur == "cta") {
+    return "cta_id_in_cluster";
+  } else if (parent == "cluster" && cur == "cta_pair") {
+    return "cta_id_in_pair";
+  } else if (parent == "cta" && cur == "warpgroup") {
+    return "warpgroup_id";
+  } else if (parent == "cta" && cur == "warp") {
+    return "warp_id";
+  } else if (parent == "warpgroup" && cur == "warp") {
+    return "warp_id_in_wg";
+  } else if (parent == "warp" && cur == "thread") {
+    return "lane_id";
+  } else if (parent == "cta" && cur == "thread") {
+    return "thread_id";
+  } else if (parent == "warpgroup" && cur == "thread") {
+    return "thread_id_in_wg";
+  }
+  LOG(FATAL) << "Unknown scope id binding: parent=" << parent << " cur=" << cur;
+  return "";
 }
 
 /*!
@@ -171,12 +264,14 @@ inline ffi::Optional<Frame> FindLowestVarDef(const ffi::ObjectRef& var, const IR
 inline std::string ReprPrintTIR(const ffi::ObjectRef& obj, const PrinterConfig& cfg) {
   IRDocsifier d(cfg);
   d->SetCommonPrefix(obj, [](const ffi::ObjectRef& obj) {
-    return obj->IsInstance<tirx::VarNode>() || obj->IsInstance<tirx::BufferNode>();
+    return obj->IsInstance<tirx::VarNode>() || obj->IsInstance<tirx::BufferTypeNode>();
   });
   With<TIRFrame> f(d, ffi::ObjectRef{nullptr});
   (*f)->AddDispatchToken(d, "tirx");
   return Docsify(obj, d, *f, cfg);
 }
+
+Doc PrintTIRCall(Call call, AccessPath call_p, IRDocsifier d);
 
 /* \brief Specify which variables are defined along with the buffer
  *
@@ -197,7 +292,7 @@ enum class BufferVarDefinition {
   // The data pointer is defined along with the buffer, along with any
   // buffer parameters (shape/stride/elem_offset) that have not
   // previously been defined.  For example,
-  // `BlockNode::match_buffers`, or the `PrimFuncNode::buffer_map`.
+  // `BlockNode::match_buffers`, or a BufferType-annotated PrimFunc parameter.
   MatchBuffer,
 };
 
@@ -213,9 +308,10 @@ enum class BufferVarDefinition {
  *     the buffer.
  * \return The ExprDoc corresponding to the buffer declaration
  */
-ExprDoc BufferDecl(const tirx::Buffer& buffer, const ffi::String& method,
+ExprDoc BufferDecl(const tirx::BufferVar& buffer, const ffi::String& method,
                    const ffi::Array<ExprDoc>& args, const AccessPath& p, const Frame& frame,
-                   const IRDocsifier& d, BufferVarDefinition var_definitions);
+                   const IRDocsifier& d, BufferVarDefinition var_definitions,
+                   ffi::Optional<Expr> data = std::nullopt);
 
 /*!
  * \brief Declare and define a buffer as annotation
@@ -223,10 +319,15 @@ ExprDoc BufferDecl(const tirx::Buffer& buffer, const ffi::String& method,
  * \param p The object path
  * \param f The frame
  * \param d The IRDocsifier
+ * \param stringify_shape_vars Variables whose first shape use must be stringified.  The set is
+ *     passed by value so entries can be consumed as dimensions are emitted.
+ * \param stringify_compound_shape_vars Variables whose compound shape expressions must be
+ *     stringified while their bare-name uses remain direct.
  * \return The ExprDoc corresponding to the buffer declaration
  */
-ExprDoc BufferAttn(const tirx::Buffer& buffer, const AccessPath& p, const Frame& frame,
-                   const IRDocsifier& d);
+ExprDoc BufferAttn(const tirx::BufferVar& buffer, const AccessPath& p, const Frame& frame,
+                   const IRDocsifier& d, std::unordered_set<tirx::Var> stringify_shape_vars = {},
+                   std::unordered_set<tirx::Var> stringify_compound_shape_vars = {});
 
 /*!
  * \brief Print the creation of a Var
@@ -237,54 +338,17 @@ ExprDoc BufferAttn(const tirx::Buffer& buffer, const AccessPath& p, const Frame&
  */
 ExprDoc PrintVarCreation(const tirx::Var& var, const AccessPath& var_p, const IRDocsifier& d);
 
-/*! \brief A Var occurrence counter visitor */
-class OccurrenceCounter : public tirx::StmtExprVisitor {
- public:
-  /*! \brief The occurrence counter */
-  int count = 0;
-  /*! \brief The Var to count occurrence */
-  const tirx::VarNode* v = nullptr;
+/*! \brief Print a reified lambda ``(vars, body)`` as a ``LambdaDoc``.
 
-  void VisitExpr_(const tirx::VarNode* op) final {
-    if (op == v) {
-      ++count;
-    }
-    tirx::StmtExprVisitor::VisitExpr_(op);
-  }
+Used by the ``tirx.tile.select`` printer specialization. Defined in expr.cc.
+*/
+LambdaDoc PrintLambda(const ffi::ObjectRef& pred, const ffi::Array<tirx::Var>& vs,
+                      const AccessPath& vs_p, const PrimExpr& p, const AccessPath& p_p,
+                      const IRDocsifier& d);
 
-  void VisitStmt_(const tirx::BufferStoreNode* op) final {
-    VisitBuffer(op->buffer.get());
-    tirx::StmtExprVisitor::VisitStmt_(op);
-  }
-
-  void VisitExpr_(const tirx::BufferLoadNode* op) final {
-    VisitBuffer(op->buffer.get());
-    tirx::StmtExprVisitor::VisitExpr_(op);
-  }
-
-  void VisitStmt_(const tirx::AllocBufferNode* op) final {
-    VisitBuffer(op->buffer.get());
-    tirx::StmtExprVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const tirx::DeclBufferNode* op) final {
-    VisitBuffer(op->buffer.get());
-    tirx::StmtExprVisitor::VisitStmt_(op);
-  }
-
-  void VisitBuffer(const tirx::BufferNode* buffer) {
-    VisitExpr(buffer->data);
-    for (const PrimExpr& shape_i : buffer->shape) {
-      VisitExpr(shape_i);
-    }
-    for (const PrimExpr& stride_i : buffer->strides) {
-      VisitExpr(stride_i);
-    }
-    VisitExpr(buffer->elem_offset);
-  }
-
-  explicit OccurrenceCounter(const tirx::VarNode* var) { v = var; }
-};
+#ifndef TVM_SCRIPT_REPR
+#define TVM_SCRIPT_REPR(ObjectType, Method) TVM_REGISTER_SCRIPT_AS_REPR(ObjectType, Method)
+#endif
 
 }  // namespace printer
 }  // namespace script

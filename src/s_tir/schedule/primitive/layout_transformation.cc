@@ -19,7 +19,6 @@
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/cast.h>
-#include <tvm/ir/cast.h>
 #include <tvm/runtime/logging.h>
 
 #include <optional>
@@ -30,6 +29,7 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 
 using namespace tvm::tirx;
 
@@ -37,7 +37,7 @@ using namespace tvm::tirx;
  *
  * There are four ways that transformation may be handled.  Each
  * updates the buffer shape and the indices used to acces the buffer
- * in BufferStore/BufferLoad nodes, but differ in how they handle the
+ * in BufferStore/TensorLoad nodes, but differ in how they handle the
  * `pad_value`.  In order of preference, the different strategies are
  * as follows:
  *
@@ -50,7 +50,7 @@ using namespace tvm::tirx;
  * analyzed block has no write stages for the transformed buffer.
  * This buffer is an input and the caller is responsible for ensuring
  * that the padding contains the specified `pad_value`.  The generated
- * prologue contains `builtin::assume()` calls that will expose this
+ * prologue contains `tirx::builtin::assume()` calls that will expose this
  * known value during scheduling/simplification, but will be removed
  * during lowering.
  *
@@ -96,10 +96,10 @@ class TransformLayoutPlanner : private StmtExprVisitor {
   using TransformPlan =
       std::variant<ProloguePlan, ReplacementPlan, EpiloguePlan, NoPaddingRequired>;
 
-  static TransformPlan Plan(SBlock block, Buffer old_buffer, Buffer new_buffer, IndexMap index_map,
-                            IndexMap inverse, PrimExpr padding_predicate,
-                            ffi::Optional<IndexMap> pad_value, arith::Analyzer* analyzer) {
-    TVM_FFI_ICHECK(!pad_value.defined() || pad_value.value()->final_indices.size() == 1)
+  static TransformPlan Plan(SBlock block, BufferVar old_buffer, BufferVar new_buffer,
+                            IndexMap index_map, IndexMap inverse, PrimExpr padding_predicate,
+                            ffi::Optional<IndexMap> pad_value, arith::AnalyzerObj* analyzer) {
+    TVM_FFI_ICHECK(!pad_value.has_value() || pad_value.value()->final_indices.size() == 1)
         << "Internal error: Should be caught by ScheduleError checks prior to this point";
     TransformLayoutPlanner visitor(old_buffer);
     visitor(block);
@@ -126,7 +126,7 @@ class TransformLayoutPlanner : private StmtExprVisitor {
     bool contains_row_major_traversal{false};
   };
 
-  explicit TransformLayoutPlanner(Buffer old_buffer) : old_buffer_(old_buffer) {}
+  explicit TransformLayoutPlanner(BufferVar old_buffer) : old_buffer_(old_buffer) {}
 
   void VisitStmt_(const ForNode* op) override {
     BindLoopVar context(this, ffi::GetRef<For>(op));
@@ -223,12 +223,14 @@ class TransformLayoutPlanner : private StmtExprVisitor {
 
   class BufferStoreReplacer : public StmtExprMutator {
    public:
-    BufferStoreReplacer(const WriteInfo& info, const Buffer& new_buffer, PrimExpr padding_predicate,
-                        const IndexMap& inverse, const ffi::Optional<IndexMap>& pad_value,
-                        ffi::Map<SBlock, SBlock>* new_block_to_old, arith::Analyzer* analyzer)
+    BufferStoreReplacer(const WriteInfo& info, const BufferVar& new_buffer,
+                        PrimExpr padding_predicate, const IndexMap& inverse,
+                        const ffi::Optional<IndexMap>& pad_value,
+                        ffi::Map<SBlock, SBlock>* new_block_to_old, arith::AnalyzerObj* analyzer)
         : info(info),
           new_buffer(new_buffer),
-          new_indices(inverse->initial_indices),
+          new_indices(
+              inverse->initial_indices.Map([](PrimVar var) { return static_cast<Var>(var); })),
           padding_predicate(padding_predicate),
           inverse(inverse),
           pad_value(pad_value),
@@ -292,10 +294,10 @@ class TransformLayoutPlanner : private StmtExprVisitor {
       // Therefore, generate new virtual indices for iterating over
       // the post-transform buffer.
 
-      new_indices = inverse->initial_indices.Map([](Var var) {
+      new_indices = inverse->initial_indices.Map([](PrimVar var) {
         std::stringstream ss;
-        ss << "v_" << var->name_hint;
-        return Var(ss.str(), var.dtype());
+        ss << "v_" << var->name;
+        return Var(ss.str(), var.ty());
       });
 
       ffi::Map<Var, Var>
@@ -313,9 +315,9 @@ class TransformLayoutPlanner : private StmtExprVisitor {
         Var var = inverse->initial_indices[i];
         Var virtual_var = new_indices[i];
         PrimExpr dim = new_buffer->shape[i];
-        new_iter_values.push_back(var);
-        new_iter_vars.push_back(
-            IterVar(Range::FromMinExtent(make_zero(dim.dtype()), dim), virtual_var, kDataPar));
+        new_iter_values.push_back(var.as_or_throw<PrimExpr>());
+        new_iter_vars.push_back(IterVar(Range::FromMinExtent(IntImm(dim.ty(), 0), dim),
+                                        virtual_var.as_or_throw<PrimVar>(), kDataPar));
         loop_var_to_virtual_var.Set(var, virtual_var);
       }
 
@@ -326,7 +328,7 @@ class TransformLayoutPlanner : private StmtExprVisitor {
 
       TVM_FFI_ICHECK_EQ(inverse->final_indices.size(), old_indices.size());
       for (size_t i = 0; i < old_indices.size(); i++) {
-        Var var = Downcast<Var>(old_indices[i]);
+        Var var = old_indices[i].as_or_throw<Var>();
         PrimExpr expr = Substitute(inverse->final_indices[i], loop_var_to_virtual_var);
         var_remap.Set(var, expr);
       }
@@ -358,8 +360,9 @@ class TransformLayoutPlanner : private StmtExprVisitor {
       BufferStore store = ffi::GetRef<BufferStore>(op);
       if (can_replace) {
         ffi::Array<PrimExpr> new_index_exprs =
-            new_indices.Map([](const auto& var) -> PrimExpr { return var; });
-        PrimExpr pad_value_at_index = pad_value.value()->MapIndices(new_index_exprs, analyzer)[0];
+            new_indices.Map([](const Var& var) { return var.as_or_throw<PrimExpr>(); });
+        PrimExpr pad_value_at_index = pad_value.value()->MapIndices(
+            new_index_exprs, ffi::GetRef<arith::Analyzer>(analyzer))[0];
         store =
             BufferStore(new_buffer, if_then_else(padding_predicate, pad_value_at_index, op->value),
                         new_index_exprs);
@@ -370,9 +373,10 @@ class TransformLayoutPlanner : private StmtExprVisitor {
     }
 
     Stmt VisitStmt_(const SBlockRealizeNode* op) final {
-      SBlockRealize realize = Downcast<SBlockRealize>(StmtExprMutator::VisitStmt_(op));
+      SBlockRealize realize = StmtExprMutator::VisitStmt_(op).as_or_throw<SBlockRealize>();
 
-      if (op == info.innermost_block_realize.get()) {
+      if (info.innermost_block_realize.has_value() &&
+          op == info.innermost_block_realize.value().get()) {
         SBlock block = realize->block;
         if (!block->iter_vars.same_as(this->new_iter_vars)) {
           block.CopyOnWrite()->iter_vars = this->new_iter_vars;
@@ -392,13 +396,13 @@ class TransformLayoutPlanner : private StmtExprVisitor {
 
     Stmt VisitStmt_(const SBlockNode* op) final {
       SBlock orig = ffi::GetRef<SBlock>(op);
-      SBlock mutated = Downcast<SBlock>(StmtExprMutator::VisitStmt_(op));
+      SBlock mutated = StmtExprMutator::VisitStmt_(op).as_or_throw<SBlock>();
 
       RecordReplacement(orig, mutated);
       return mutated;
     }
 
-    PrimExpr VisitExpr_(const VarNode* op) final {
+    Expr VisitExpr_(const VarNode* op) final {
       Var var = ffi::GetRef<Var>(op);
       if (auto opt = var_remap.Get(var)) {
         return opt.value();
@@ -426,7 +430,7 @@ class TransformLayoutPlanner : private StmtExprVisitor {
     }
 
     const WriteInfo& info;
-    const Buffer& new_buffer;
+    const BufferVar& new_buffer;
     ffi::Array<Var> new_indices;
     ffi::Array<IterVar> new_iter_vars;
     ffi::Array<PrimExpr> new_iter_values;
@@ -435,14 +439,14 @@ class TransformLayoutPlanner : private StmtExprVisitor {
     const ffi::Optional<IndexMap>& pad_value;
     ffi::Map<SBlock, SBlock>& new_block_to_old;
     bool all_stores_replaced{true};
-    arith::Analyzer* analyzer;
+    arith::AnalyzerObj* analyzer;
 
     ffi::Map<Var, PrimExpr> var_remap;
   };
 
-  TransformPlan Finalize(Buffer new_buffer, IndexMap index_map, IndexMap inverse,
+  TransformPlan Finalize(BufferVar new_buffer, IndexMap index_map, IndexMap inverse,
                          PrimExpr padding_predicate, ffi::Optional<IndexMap> pad_value,
-                         arith::Analyzer* analyzer) const {
+                         arith::AnalyzerObj* analyzer) const {
     if (auto prologue_plan = FinalizeProloguePlan(new_buffer, index_map, inverse, padding_predicate,
                                                   pad_value, analyzer);
         prologue_plan.has_value()) {
@@ -460,11 +464,11 @@ class TransformLayoutPlanner : private StmtExprVisitor {
     }
   }
 
-  std::optional<ProloguePlan> FinalizeProloguePlan(Buffer new_buffer, IndexMap index_map,
+  std::optional<ProloguePlan> FinalizeProloguePlan(BufferVar new_buffer, IndexMap index_map,
                                                    IndexMap inverse, PrimExpr padding_predicate,
                                                    ffi::Optional<IndexMap> pad_value,
-                                                   arith::Analyzer* analyzer) const {
-    if (write_info_.size() || is_zero(padding_predicate) || !pad_value.defined()) {
+                                                   arith::AnalyzerObj* analyzer) const {
+    if (write_info_.size() || is_zero(padding_predicate) || !pad_value.has_value()) {
       return std::nullopt;
     }
 
@@ -476,8 +480,8 @@ class TransformLayoutPlanner : private StmtExprVisitor {
     for (size_t i = 0; i < inverse->initial_indices.size(); i++) {
       const auto& loop_var = inverse->initial_indices[i];
       const auto& dim = new_buffer->shape[i];
-      Var block_var("v_" + loop_var->name_hint, loop_var->dtype);
-      IterVar iter_var(Range(0, dim), block_var, kDataPar);
+      Var block_var("v_" + loop_var->name, loop_var.ty());
+      IterVar iter_var(Range(0, dim), block_var.as_or_throw<PrimVar>(), kDataPar);
       loop_indices_to_block_indices.Set(loop_var, block_var);
       indices.push_back(iter_var->var);
       iter_vars.push_back(iter_var);
@@ -485,37 +489,39 @@ class TransformLayoutPlanner : private StmtExprVisitor {
     }
     padding_predicate = Substitute(std::move(padding_predicate), loop_indices_to_block_indices);
 
-    PrimExpr pad_value_at_index = pad_value.value()->MapIndices(indices, analyzer)[0];
+    PrimExpr pad_value_at_index =
+        pad_value.value()->MapIndices(indices, ffi::GetRef<arith::Analyzer>(analyzer))[0];
     PrimExpr expr = (!padding_predicate) || (BufferLoad(new_buffer, indices) == pad_value_at_index);
-    Stmt stmt = Evaluate(Call(DataType::Bool(), builtin::assume(), {expr}));
+    Stmt stmt =
+        Evaluate(Call(PrimType::Bool(), tirx::builtin::assume(), {expr}).as_or_throw<PrimExpr>());
 
     std::stringstream block_name;
-    block_name << "buffer_" << new_buffer->name << "_assumptions";
+    block_name << "buffer_" << new_buffer.name() << "_assumptions";
     auto read_region = BufferRegion::FromPoint(new_buffer, indices);
-    stmt = SBlockRealize(iter_values, Bool(true),
+    stmt = SBlockRealize(iter_values, IntImm::Bool(true),
                          SBlock(iter_vars, {read_region}, {}, block_name.str(), stmt));
 
     for (size_t rev_i = 0; rev_i < inverse->initial_indices.size(); rev_i++) {
       size_t i = (inverse->initial_indices.size() - 1) - rev_i;
       Var loop_var = inverse->initial_indices[i];
       PrimExpr extent = new_buffer->shape[i];
-      stmt = For(loop_var, 0, extent, ForKind::kSerial, stmt);
+      stmt = For(loop_var.as_or_throw<PrimVar>(), 0, extent, ForKind::kSerial, stmt);
     }
     return ProloguePlan{stmt};
   }
 
-  std::optional<ReplacementPlan> FinalizeReplacementPlan(Buffer new_buffer, IndexMap index_map,
+  std::optional<ReplacementPlan> FinalizeReplacementPlan(BufferVar new_buffer, IndexMap index_map,
                                                          IndexMap inverse,
                                                          PrimExpr padding_predicate,
                                                          ffi::Optional<IndexMap> pad_value,
-                                                         arith::Analyzer* analyzer) const {
-    if (write_info_.empty() || is_zero(padding_predicate) || !pad_value.defined()) {
+                                                         arith::AnalyzerObj* analyzer) const {
+    if (write_info_.empty() || is_zero(padding_predicate) || !pad_value.has_value()) {
       return std::nullopt;
     }
 
     ffi::Map<SBlock, SBlock> new_block_to_old;
     auto generate_if_then_else_block = [&](const WriteInfo& info) -> ffi::Optional<Stmt> {
-      if (!info.contains_row_major_traversal || !pad_value.defined() ||
+      if (!info.contains_row_major_traversal || !pad_value.has_value() ||
           is_zero(padding_predicate)) {
         return std::nullopt;
       }
@@ -532,7 +538,7 @@ class TransformLayoutPlanner : private StmtExprVisitor {
         size_t i = (inverse->initial_indices.size() - 1) - rev_i;
         Var loop_var = inverse->initial_indices[i];
         PrimExpr extent = new_buffer->shape[i];
-        stmt = For(loop_var, 0, extent, ForKind::kSerial, stmt);
+        stmt = For(loop_var.as_or_throw<PrimVar>(), 0, extent, ForKind::kSerial, stmt);
       }
 
       return stmt;
@@ -555,11 +561,11 @@ class TransformLayoutPlanner : private StmtExprVisitor {
     }
   }
 
-  std::optional<EpiloguePlan> FinalizeEpiloguePlan(Buffer new_buffer, IndexMap index_map,
+  std::optional<EpiloguePlan> FinalizeEpiloguePlan(BufferVar new_buffer, IndexMap index_map,
                                                    IndexMap inverse, PrimExpr padding_predicate,
                                                    ffi::Optional<IndexMap> pad_value,
-                                                   arith::Analyzer* analyzer) const {
-    if (write_info_.empty() || is_zero(padding_predicate) || !pad_value.defined()) {
+                                                   arith::AnalyzerObj* analyzer) const {
+    if (write_info_.empty() || is_zero(padding_predicate) || !pad_value.has_value()) {
       return std::nullopt;
     }
 
@@ -570,18 +576,19 @@ class TransformLayoutPlanner : private StmtExprVisitor {
     for (size_t i = 0; i < inverse->initial_indices.size(); i++) {
       const auto& loop_var = inverse->initial_indices[i];
       const auto& dim = new_buffer->shape[i];
-      Var block_var("v_" + loop_var->name_hint, loop_var->dtype);
-      IterVar iter_var(Range(0, dim), block_var, kDataPar);
+      Var block_var("v_" + loop_var->name, loop_var.ty());
+      IterVar iter_var(Range(0, dim), block_var.as_or_throw<PrimVar>(), kDataPar);
       indices.push_back(iter_var->var);
       iter_vars.push_back(iter_var);
       iter_values.push_back(loop_var);
     }
 
-    PrimExpr pad_value_at_index = pad_value.value()->MapIndices(indices, analyzer)[0];
+    PrimExpr pad_value_at_index =
+        pad_value.value()->MapIndices(indices, ffi::GetRef<arith::Analyzer>(analyzer))[0];
     Stmt stmt = BufferStore(new_buffer, pad_value_at_index, indices);
 
     std::stringstream block_name;
-    block_name << "buffer_" << new_buffer->name << "_padding";
+    block_name << "buffer_" << new_buffer.name() << "_padding";
     auto write_region = BufferRegion::FromPoint(new_buffer, indices);
     stmt = SBlockRealize(iter_values, padding_predicate,
                          SBlock(iter_vars, {}, {write_region}, block_name.str(), stmt));
@@ -591,7 +598,7 @@ class TransformLayoutPlanner : private StmtExprVisitor {
       size_t i = (inverse->initial_indices.size() - 1) - rev_i;
       Var loop_var = inverse->initial_indices[i];
       PrimExpr extent = new_buffer->shape[i];
-      stmt = For(loop_var, 0, extent, ForKind::kSerial, stmt);
+      stmt = For(loop_var.as_or_throw<PrimVar>(), 0, extent, ForKind::kSerial, stmt);
     }
 
     const auto& info = write_info_.back();
@@ -633,10 +640,13 @@ class TransformLayoutPlanner : private StmtExprVisitor {
   // binding must remain visible to subsequent sibling statements.
   struct BindVariableDefinition {
     BindVariableDefinition() {}
-    BindVariableDefinition(TransformLayoutPlanner* self, Var var, PrimExpr value) {
-      if (auto loop_depth = self->LoopDependencyRange(value); loop_depth.has_value()) {
+    BindVariableDefinition(TransformLayoutPlanner* self, Var var, Expr value) {
+      auto prim_value = value.as<PrimExpr>();
+      if (!prim_value) return;
+      if (auto loop_depth = self->LoopDependencyRange(prim_value.value()); loop_depth.has_value()) {
         self->loop_depth_lookup_[var.get()] = loop_depth.value();
-        self->active_var_bindings_[var.get()] = Substitute(value, self->active_var_bindings_);
+        self->active_var_bindings_[var.get()] =
+            Substitute(prim_value.value(), self->active_var_bindings_);
       }
     }
     ~BindVariableDefinition() {}
@@ -700,7 +710,7 @@ class TransformLayoutPlanner : private StmtExprVisitor {
   ffi::Optional<SBlockRealize> innermost_block_realize_{std::nullopt};
 
   /*! \brief The buffer to be replaced */
-  Buffer old_buffer_;
+  BufferVar old_buffer_;
 };
 
 /*!
@@ -752,18 +762,18 @@ class TransformLayoutRewriter : private arith::IRMutatorWithAnalyzer {
    * new block
    */
   static std::pair<Stmt, ffi::Map<SBlock, SBlock>> Rewrite(
-      const SBlock& scope_stmt, const Buffer& old_buffer, const Buffer& new_buffer,
+      const SBlock& scope_stmt, const BufferVar& old_buffer, const BufferVar& new_buffer,
       const IndexMap& index_map, const ffi::Optional<IndexMap>& opt_inverse,
       const PrimExpr& padding_predicate, const ffi::Optional<IndexMap>& pad_value) {
     arith::Analyzer analyzer;
-    auto plan = pad_value.defined()
+    auto plan = pad_value.has_value()
                     ? TransformLayoutPlanner::Plan(scope_stmt, old_buffer, new_buffer, index_map,
                                                    opt_inverse.value(), padding_predicate,
-                                                   pad_value, &analyzer)
+                                                   pad_value, analyzer.get())
                     : TransformLayoutPlanner::NoPaddingRequired();
 
-    TransformLayoutRewriter rewriter(old_buffer, new_buffer, index_map, plan, &analyzer);
-    SBlock result = Downcast<SBlock>(rewriter(scope_stmt));
+    TransformLayoutRewriter rewriter(old_buffer, new_buffer, index_map, plan, analyzer);
+    SBlock result = rewriter(scope_stmt).as_or_throw<SBlock>();
     if (auto plan_ptr = std::get_if<TransformLayoutPlanner::ProloguePlan>(&plan)) {
       auto write_ptr = result.CopyOnWrite();
       write_ptr->body = SeqStmt({plan_ptr->prologue, write_ptr->body});
@@ -776,24 +786,24 @@ class TransformLayoutRewriter : private arith::IRMutatorWithAnalyzer {
   }
 
  private:
-  TransformLayoutRewriter(const Buffer& old_buffer, const Buffer& new_buffer,
+  TransformLayoutRewriter(const BufferVar& old_buffer, const BufferVar& new_buffer,
                           const IndexMap& index_map,
                           const TransformLayoutPlanner::TransformPlan& plan,
-                          arith::Analyzer* analyzer)
+                          const arith::Analyzer& analyzer)
       : IRMutatorWithAnalyzer(analyzer),
         old_buffer_(old_buffer),
         new_buffer_(new_buffer),
         index_map_(index_map),
         plan_(plan),
-        buffer_data_to_buffer_{{new_buffer->data, new_buffer}} {
+        buffer_data_to_buffer_{{new_buffer.var(), new_buffer}} {
     if (auto plan_ptr = std::get_if<TransformLayoutPlanner::ReplacementPlan>(&plan_)) {
       new_block_to_old_ = plan_ptr->new_block_to_old;
     }
   }
 
-  void RewriteBufferAccess(Buffer* buffer, ffi::Array<PrimExpr>* indices) {
+  void RewriteBufferAccess(BufferVar* buffer, ffi::Array<PrimExpr>* indices) {
     *buffer = new_buffer_;
-    *indices = index_map_->MapIndices(*indices, &index_simplifier_);
+    *indices = index_map_->MapIndices(*indices, index_simplifier_);
     *indices = this->IterMapSimplifyWithContext(*indices, true);
   }
 
@@ -826,17 +836,19 @@ class TransformLayoutRewriter : private arith::IRMutatorWithAnalyzer {
     return Parent::VisitStmt_(op);
   }
 
-  PrimExpr VisitExpr_(const BufferLoadNode* op) final {
-    BufferLoad buffer_load = Downcast<BufferLoad>(Parent::VisitExpr_(op));
-    if (buffer_load->buffer.same_as(old_buffer_)) {
-      auto* n = buffer_load.CopyOnWrite();
-      RewriteBufferAccess(&n->buffer, &n->indices);
+  Expr VisitExpr_(const TensorLoadNode* op) final {
+    TensorLoad buffer_load = Parent::VisitExpr_(op).as_or_throw<TensorLoad>();
+    if (buffer_load->source.as_or_throw<tvm::tirx::BufferVar>().same_as(old_buffer_)) {
+      BufferVar buffer = buffer_load->source.as_or_throw<tvm::tirx::BufferVar>();
+      ffi::Array<PrimExpr> indices = buffer_load->indices;
+      RewriteBufferAccess(&buffer, &indices);
+      return BufferLoad(buffer, indices, buffer_load->span);
     }
     return buffer_load;
   }
 
   Stmt VisitStmt_(const BufferStoreNode* op) final {
-    BufferStore buffer_store = Downcast<BufferStore>(Parent::VisitStmt_(op));
+    BufferStore buffer_store = Parent::VisitStmt_(op).as_or_throw<BufferStore>();
     if (buffer_store->buffer.same_as(old_buffer_)) {
       auto* n = buffer_store.CopyOnWrite();
       RewriteBufferAccess(&n->buffer, &n->indices);
@@ -876,7 +888,7 @@ class TransformLayoutRewriter : private arith::IRMutatorWithAnalyzer {
       return block;
     }();
 
-    SBlock block = Downcast<SBlock>(Parent::VisitStmt_(op));
+    SBlock block = Parent::VisitStmt_(op).as_or_throw<SBlock>();
 
     auto infered_access_regions = GetSBlockReadWriteRegion(block, buffer_data_to_buffer_);
     auto* n = block.CopyOnWrite();
@@ -894,7 +906,7 @@ class TransformLayoutRewriter : private arith::IRMutatorWithAnalyzer {
       }
       return match_buf;
     });
-    n->alloc_buffers.MutateByApply([this](const Buffer& buffer) {
+    n->alloc_buffers.MutateByApply([this](const BufferVar& buffer) {
       if (buffer.same_as(old_buffer_)) {
         return new_buffer_;
       } else {
@@ -924,18 +936,18 @@ class TransformLayoutRewriter : private arith::IRMutatorWithAnalyzer {
     new_block_to_old_.Set(after, before);
   }
 
-  const Buffer& old_buffer_;
-  const Buffer& new_buffer_;
+  const BufferVar& old_buffer_;
+  const BufferVar& new_buffer_;
   const IndexMap& index_map_;
   const TransformLayoutPlanner::TransformPlan& plan_;
-  ffi::Map<Var, Buffer> buffer_data_to_buffer_;
+  ffi::Map<Var, BufferVar> buffer_data_to_buffer_;
   ffi::Map<SBlock, SBlock> new_block_to_old_;
   arith::Analyzer index_simplifier_;
 };
 
 class BufferIsSubregionError : public ScheduleError {
  public:
-  explicit BufferIsSubregionError(IRModule mod, Buffer buffer) : mod_(mod), buffer_(buffer) {}
+  explicit BufferIsSubregionError(IRModule mod, BufferVar buffer) : mod_(mod), buffer_(buffer) {}
 
   ffi::String FastErrorString() const final {
     return "ScheduleError: The input buffer is defined in `match_buffer` of a block, it is expected"
@@ -944,7 +956,8 @@ class BufferIsSubregionError : public ScheduleError {
 
   ffi::String DetailRenderTemplate() const final {
     std::ostringstream os;
-    os << "ScheduleError: The input buffer " << buffer_->name << " is defined in `match_buffer` of "
+    os << "ScheduleError: The input buffer " << buffer_.name()
+       << " is defined in `match_buffer` of "
        << "a block, it is expected to be a function parameter or allocated by a block.";
     return os.str();
   }
@@ -954,7 +967,7 @@ class BufferIsSubregionError : public ScheduleError {
 
  private:
   IRModule mod_;
-  Buffer buffer_;
+  BufferVar buffer_;
 };
 
 class TransformationPaddingIndexMapError : public ScheduleError {
@@ -986,10 +999,10 @@ class TransformationPaddingIndexMapError : public ScheduleError {
 
 class TransformationPaddingTypeError : public ScheduleError {
  public:
-  TransformationPaddingTypeError(IRModule mod, Buffer buffer, IndexMap pad_value)
+  TransformationPaddingTypeError(IRModule mod, BufferVar buffer, IndexMap pad_value)
       : mod_(mod), buffer_(buffer), pad_value_(pad_value) {
     TVM_FFI_ICHECK_EQ(pad_value_->final_indices.size(), 1);
-    pad_value_dtype_ = pad_value_->final_indices[0].dtype();
+    pad_value_dtype_ = pad_value_->final_indices[0].ty()->dtype;
   }
 
   ffi::String FastErrorString() const final {
@@ -1000,7 +1013,7 @@ class TransformationPaddingTypeError : public ScheduleError {
 
   ffi::String DetailRenderTemplate() const final {
     std::ostringstream ss;
-    ss << "ScheduleError: Buffer " << buffer_->name << " has elements of type " << buffer_->dtype
+    ss << "ScheduleError: Buffer " << buffer_.name() << " has elements of type " << buffer_->dtype
        << ", but the transformation fills padding with " << pad_value_ << ", which is of type "
        << pad_value_dtype_;
     return ss.str();
@@ -1011,14 +1024,14 @@ class TransformationPaddingTypeError : public ScheduleError {
 
  private:
   IRModule mod_;
-  Buffer buffer_;
+  BufferVar buffer_;
   IndexMap pad_value_;
-  DataType pad_value_dtype_;
+  DLDataType pad_value_dtype_;
 };
 
 class TransformationPaddingExpressionError : public ScheduleError {
  public:
-  static void Check(IRModule mod, Buffer buffer, IndexMap pad_value) {
+  static void Check(IRModule mod, BufferVar buffer, IndexMap pad_value) {
     Visitor visitor(buffer);
     TVM_FFI_ICHECK_EQ(pad_value->final_indices.size(), 1)
         << "Internal error: Should be caught by ScheduleError checks prior to this point";
@@ -1031,33 +1044,34 @@ class TransformationPaddingExpressionError : public ScheduleError {
 
  private:
   struct Visitor : ExprVisitor {
-    explicit Visitor(const Buffer& buffer) : buffer_(buffer) {}
+    explicit Visitor(const BufferVar& buffer) : buffer_(buffer) {}
 
-    void VisitExpr_(const BufferLoadNode* op) final {
-      if (!op->buffer.same_as(buffer_)) {
-        illegal_load = ffi::GetRef<BufferLoad>(op);
+    void VisitExpr_(const TensorLoadNode* op) final {
+      if (!op->source.as_or_throw<tvm::tirx::BufferVar>().same_as(buffer_)) {
+        illegal_load = ffi::GetRef<TensorLoad>(op);
       }
       ExprVisitor::VisitExpr_(op);
     }
 
-    const Buffer& buffer_;
-    ffi::Optional<BufferLoad> illegal_load;
+    const BufferVar& buffer_;
+    ffi::Optional<TensorLoad> illegal_load;
   };
 
-  TransformationPaddingExpressionError(IRModule mod, Buffer buffer, IndexMap pad_value,
-                                       BufferLoad illegal_load)
+  TransformationPaddingExpressionError(IRModule mod, BufferVar buffer, IndexMap pad_value,
+                                       TensorLoad illegal_load)
       : mod_(mod), buffer_(buffer), pad_value_(pad_value), illegal_load_(illegal_load) {}
 
   ffi::String FastErrorString() const final {
     std::ostringstream ss;
-    ss << "ScheduleError: Pad value may not contain load from " << illegal_load_->buffer->name;
+    ss << "ScheduleError: Pad value may not contain load from "
+       << illegal_load_->source.as_or_throw<tvm::tirx::BufferVar>().name();
     return ss.str();
   }
 
   ffi::String DetailRenderTemplate() const final {
     std::ostringstream ss;
-    ss << "ScheduleError: Pad value may only contain BufferLoad from the transformed buffer "
-       << buffer_->name << ", but pad_value " << pad_value_ << " contains expression "
+    ss << "ScheduleError: Pad value may only contain TensorLoad from the transformed buffer "
+       << buffer_.name() << ", but pad_value " << pad_value_ << " contains expression "
        << illegal_load_;
     return ss.str();
   }
@@ -1066,14 +1080,14 @@ class TransformationPaddingExpressionError : public ScheduleError {
   ffi::Array<ffi::ObjectRef> LocationsOfInterest() const final { return {}; }
 
   IRModule mod_;
-  Buffer buffer_;
+  BufferVar buffer_;
   IndexMap pad_value_;
-  BufferLoad illegal_load_;
+  TensorLoad illegal_load_;
 };
 
 class TransformationIntroducesPaddingError : public ScheduleError {
  public:
-  TransformationIntroducesPaddingError(IRModule mod, Buffer buffer, IndexMap index_map,
+  TransformationIntroducesPaddingError(IRModule mod, BufferVar buffer, IndexMap index_map,
                                        PrimExpr padding_predicate)
       : mod_(std::move(mod)),
         buffer_(std::move(buffer)),
@@ -1088,9 +1102,9 @@ class TransformationIntroducesPaddingError : public ScheduleError {
 
   ffi::String DetailRenderTemplate() const final {
     arith::Analyzer analyzer;
-    auto new_shape = index_map_->MapShape(buffer_->shape, &analyzer);
+    auto new_shape = index_map_->MapShape(buffer_->shape, analyzer);
     std::ostringstream os;
-    os << "The transformation " << index_map_ << " applied on buffer " << buffer_->name
+    os << "The transformation " << index_map_ << " applied on buffer " << buffer_.name()
        << " of shape " << buffer_->shape << " would result in shape " << new_shape
        << ".  However, this would introduce padding wherever " << padding_predicate_ << " is true.";
     return os.str();
@@ -1101,7 +1115,7 @@ class TransformationIntroducesPaddingError : public ScheduleError {
 
  private:
   IRModule mod_;
-  Buffer buffer_;
+  BufferVar buffer_;
   IndexMap index_map_;
   PrimExpr padding_predicate_;
 };
@@ -1114,21 +1128,23 @@ IndexMap LegalizeIndexMapDType(const IndexMap& index_map, const ffi::Array<PrimE
 
   ffi::Array<Var> initial_indices;
   ffi::Map<Var, PrimExpr> var_map;
-  std::optional<DataType> index_dtype = std::nullopt;
+  std::optional<DLDataType> index_dtype = std::nullopt;
 
   for (size_t i = 0; i < args.size(); ++i) {
+    DLDataType arg_dtype = args[i].ty()->dtype;
     if (index_dtype.has_value()) {
-      TVM_FFI_ICHECK_EQ(*index_dtype, args[i]->dtype)
-          << "Buffer index " << args[i] << " has dtype " << args[i]->dtype
+      TVM_FFI_ICHECK_EQ(*index_dtype, arg_dtype)
+          << "Buffer index " << args[i] << " has dtype " << arg_dtype
           << ", but previous index for the same buffer access used index type " << *index_dtype;
     } else {
-      index_dtype = args[i]->dtype;
+      index_dtype = arg_dtype;
     }
 
-    if (args[i]->dtype != initial_indices_orig[i].dtype()) {
-      auto new_idx = Var(initial_indices_orig[i]->name_hint, args[i]->dtype);
+    DLDataType initial_dtype = initial_indices_orig[i].ty()->dtype;
+    if (arg_dtype != initial_dtype) {
+      auto new_idx = Var(initial_indices_orig[i]->name, args[i].ty());
       initial_indices.push_back(new_idx);
-      var_map.Set(initial_indices_orig[i], new_idx);
+      var_map.Set(initial_indices_orig[i], new_idx.as_or_throw<PrimExpr>());
     } else {
       initial_indices.push_back(initial_indices_orig[i]);
     }
@@ -1138,18 +1154,21 @@ IndexMap LegalizeIndexMapDType(const IndexMap& index_map, const ffi::Array<PrimE
     auto final_indices = index_map->final_indices.Map([&](PrimExpr index) {
       if (auto* ptr = index.as<IntImmNode>()) {
         TVM_FFI_ICHECK(index_dtype.has_value());
-        return tirx::make_const(*index_dtype, ptr->value);
+        return tirx::MakeConst(PrimType(*index_dtype), ptr->value);
       } else {
         return SubstituteWithDataTypeLegalization(index,
                                                   [&](const Var& var) { return var_map.Get(var); });
       }
     });
-    ffi::Optional<IndexMap> opt_inverse_index_map =
-        Downcast<ffi::Optional<IndexMap>>(index_map->inverse_index_map);
-    if (opt_inverse_index_map.defined()) {
+    ffi::Optional<IndexMap> opt_inverse_index_map = std::nullopt;
+    if (index_map->inverse_index_map.has_value()) {
+      opt_inverse_index_map = index_map->inverse_index_map.value().as_or_throw<IndexMap>();
+    }
+    if (opt_inverse_index_map.has_value()) {
       opt_inverse_index_map = LegalizeIndexMapDType(opt_inverse_index_map.value(), final_indices);
     }
-    return IndexMap(initial_indices, final_indices, opt_inverse_index_map);
+    return IndexMap(initial_indices.Map([](Var var) { return var.as_or_throw<PrimVar>(); }),
+                    final_indices, opt_inverse_index_map);
   }
   return index_map;
 }
@@ -1158,79 +1177,79 @@ void TransformLayout(ScheduleState self, const StmtSRef& block_sref, int buffer_
                      BufferIndexType buffer_index_type, const IndexMap& index_map_orig,
                      const ffi::Optional<IndexMap>& pad_value, bool assume_injective_transform) {
   arith::Analyzer analyzer;
-  AddShapeVarBounds(self, block_sref.get(), &analyzer);
+  AddShapeVarBounds(self, block_sref.get(), analyzer.get());
   // Step 1: Input handling and error checking
   const SBlockNode* block_ptr = TVM_SREF_TO_SBLOCK(block_sref);
-  Buffer old_buffer =
+  BufferVar old_buffer =
       GetNthAccessBuffer(self, ffi::GetRef<SBlock>(block_ptr), buffer_index, buffer_index_type);
 
   auto index_map = LegalizeIndexMapDType(index_map_orig, old_buffer->shape);
 
   auto [defining_site_sref, is_alloc] = GetBufferDefiningSite(block_sref, old_buffer);
-  if (defining_site_sref.defined() && !is_alloc) {
+  if (defining_site_sref.has_value() && !is_alloc) {
     throw BufferIsSubregionError(self->mod, old_buffer);
   }
   if (pad_value) {
     if (pad_value.value()->final_indices.size() != 1) {
       throw TransformationPaddingIndexMapError(self->mod, pad_value.value());
     }
-    if (pad_value.value()->final_indices[0]->dtype != old_buffer->dtype) {
+    if (pad_value.value()->final_indices[0].ty() != old_buffer->dtype) {
       throw TransformationPaddingTypeError(self->mod, old_buffer, pad_value.value());
     }
 
     TransformationPaddingExpressionError::Check(self->mod, old_buffer, pad_value.value());
   }
 
-  StmtSRef scope_sref = defining_site_sref.defined()
+  StmtSRef scope_sref = defining_site_sref.has_value()
                             ? defining_site_sref.value()
                             : GetScopeRoot(self, block_sref, /*require_stage_pipeline=*/false);
   const SBlockNode* scope_block = TVM_SREF_TO_SBLOCK(scope_sref);
 
   ffi::Optional<IndexMap> opt_inverse = std::nullopt;
-  PrimExpr padding_predicate = Bool(false);
+  PrimExpr padding_predicate = IntImm::Bool(false);
   if (!assume_injective_transform) {
     std::tie(opt_inverse, padding_predicate) = [&]() {
       ffi::Array<Range> region;
       for (const auto& dim : old_buffer->shape) {
-        region.push_back(Range::FromMinExtent(make_zero(dim.dtype()), dim));
+        region.push_back(Range::FromMinExtent(IntImm(dim.ty(), 0), dim));
       }
-      return index_map.NonSurjectiveInverse(region, &analyzer);
+      return index_map.NonSurjectiveInverse(region, analyzer);
     }();
   }
 
   bool has_padding = !is_zero(padding_predicate);
-  if (has_padding && !pad_value.defined()) {
+  if (has_padding && !pad_value.has_value()) {
     throw TransformationIntroducesPaddingError(self->mod, old_buffer, index_map, padding_predicate);
   }
 
   // Step 2: Infer the shape of the new buffer
-  Buffer new_buffer = old_buffer;
-  new_buffer.CopyOnWrite()->shape = index_map->MapShape(old_buffer->shape, &analyzer);
+  auto new_buffer_type = CopyBufferType(old_buffer);
+  new_buffer_type->shape = index_map->MapShape(old_buffer->shape, analyzer);
+  BufferVar new_buffer = RebuildBufferVar(old_buffer, std::move(new_buffer_type));
 
   // Step 3: Rewrite BufferLoad/BufferStore access indices, block read/write regions, and block
   // alloc_buffers.
   auto [new_stmt, block_sref_reuse] =
       TransformLayoutRewriter::Rewrite(ffi::GetRef<SBlock>(scope_block), old_buffer, new_buffer,
                                        index_map, opt_inverse, padding_predicate, pad_value);
-  SBlock new_scope_block = Downcast<SBlock>(new_stmt);
+  SBlock new_scope_block = new_stmt.as_or_throw<SBlock>();
 
-  // Step 4: Rewrite buffer_map of the PrimFunc if necessary.
-  if (!defining_site_sref.defined()) {
+  // Step 4: Rewrite the PrimFunc buffer parameter if necessary.
+  if (!defining_site_sref.has_value()) {
     GlobalVar g_var;
     const auto* old_func = GetRootPrimFunc(self->mod, scope_block, &g_var);
     IRModuleNode* new_mod = self->mod.CopyOnWrite();
     ffi::MapObj* new_map = new_mod->functions.CopyOnWrite();
 
-    ffi::Map<Var, Buffer> new_buffer_map;
-    for (auto [var, buffer] : old_func->buffer_map) {
-      if (buffer.same_as(old_buffer)) {
-        buffer = new_buffer;
+    ffi::Array<Var> new_params = old_func->params.Map([&](Var param) -> Var {
+      if (auto buffer = param.as<BufferVar>(); buffer && buffer.value().same_as(old_buffer)) {
+        return new_buffer.var();
       }
-      new_buffer_map.Set(var, buffer);
-    }
+      return param;
+    });
 
-    PrimFunc ref_new_func(old_func->params, old_func->body, old_func->ret_type, new_buffer_map,
-                          old_func->attrs, old_func->span);
+    PrimFunc ref_new_func(new_params, old_func->body, old_func->ret_type, old_func->attrs,
+                          old_func->span);
     new_map->at(g_var) = std::move(ref_new_func);
   }
 
@@ -1255,8 +1274,8 @@ IterVarType DetectNewBlockIterType(
   IterVarType result{kOpaque};
   bool found = false;
   PostOrderVisit(expr, [&](const ffi::ObjectRef& obj) {
-    if (const VarNode* var = obj.as<VarNode>()) {
-      auto it = block_iter_type_map.find(var);
+    if (auto var = obj.as<PrimVar>()) {
+      auto it = block_iter_type_map.find(var.value().get());
       if (it != block_iter_type_map.end()) {
         if (!found) {
           found = true;
@@ -1360,13 +1379,13 @@ void TransformBlockLayout(ScheduleState self, const StmtSRef& block_sref,
   const SBlockNode* block_ptr = TVM_SREF_TO_SBLOCK(block_sref);
   const SBlock& block = ffi::GetRef<SBlock>(block_ptr);
   arith::Analyzer analyzer;
-  AddShapeVarBounds(self, block_sref.get(), &analyzer);
+  AddShapeVarBounds(self, block_sref.get(), analyzer.get());
 
   // Step 1: Collect outer loops and loop vars
   ffi::Array<StmtSRef> loops = GetLoops(block_sref);  // outer loops of the block
   std::unordered_set<const VarNode*> loop_vars;       // loop vars of the outer loops
   for (const StmtSRef& loop_sref : loops) {
-    CheckLoopStartsWithZero(self, loop_sref, &analyzer);
+    CheckLoopStartsWithZero(self, loop_sref, analyzer.get());
     loop_vars.emplace(loop_sref->StmtAs<ForNode>()->loop_var.get());
   }
 
@@ -1400,9 +1419,8 @@ void TransformBlockLayout(ScheduleState self, const StmtSRef& block_sref,
 
   // Step 4: Apply the IndexMap to block iters.
   IndexMapNotApplicableToBlockIterError::Check(self->mod, block, index_map);
-  ffi::Array<PrimExpr> transformed_block_iters = index_map->MapIndices(block_vars, &analyzer);
-  ffi::Array<PrimExpr> new_block_iter_range =
-      index_map->MapShape(block_iter_range_array, &analyzer);
+  ffi::Array<PrimExpr> transformed_block_iters = index_map->MapIndices(block_vars, analyzer);
+  ffi::Array<PrimExpr> new_block_iter_range = index_map->MapShape(block_iter_range_array, analyzer);
 
   // Step 5: Create the new block after transformation.
 
@@ -1411,8 +1429,8 @@ void TransformBlockLayout(ScheduleState self, const StmtSRef& block_sref,
   ffi::Array<IterVar> new_block_iters;  // new block iters
   ffi::Array<PrimExpr> new_block_vars;  // iter_var->var of new block iters
   for (size_t i = 0; i < transformed_block_iters.size(); ++i) {
-    Var new_block_var{"v" + std::to_string(i), transformed_block_iters[i]->dtype};
-    new_block_vars.push_back(new_block_var);
+    Var new_block_var{"v" + std::to_string(i), transformed_block_iters[i].ty()};
+    new_block_vars.push_back(new_block_var.as_or_throw<PrimExpr>());
     IterVarType iter_type;
     if (is_one(new_block_iter_range[i])) {
       iter_type = kDataPar;
@@ -1423,10 +1441,10 @@ void TransformBlockLayout(ScheduleState self, const StmtSRef& block_sref,
       throw OpaqueNewIterTypeError(self->mod, ffi::GetRef<SBlock>(block_ptr),
                                    transformed_block_iters[i]);
     }
-    auto dtype = new_block_var.dtype();
+    PrimType dtype = new_block_var->ty.as_or_throw<PrimType>();
     new_block_iters.push_back(IterVar(
-        /*dom=*/Range::FromMinExtent(make_zero(dtype), cast(dtype, new_block_iter_range[i])),
-        /*var=*/std::move(new_block_var), /*iter_type=*/iter_type));
+        /*dom=*/Range::FromMinExtent(IntImm(dtype, 0), cast(dtype, new_block_iter_range[i])),
+        /*var=*/std::move(new_block_var).as_or_throw<PrimVar>(), /*iter_type=*/iter_type));
   }
 
   // Step 5.2: Update the block body. Use the inverse map f^{-1} to replace the original block iters
@@ -1436,32 +1454,33 @@ void TransformBlockLayout(ScheduleState self, const StmtSRef& block_sref,
   {
     ffi::Array<Range> initial_ranges;
     for (const PrimExpr& extent : block_iter_range_array) {
-      initial_ranges.push_back(Range::FromMinExtent(make_const(extent.dtype(), 0), extent));
+      initial_ranges.push_back(Range::FromMinExtent(IntImm(extent.ty(), 0), extent));
     }
     IndexMap inverse_index_map{nullptr};
     try {
-      inverse_index_map = index_map.Inverse(initial_ranges, &analyzer);
+      inverse_index_map = index_map.Inverse(initial_ranges, analyzer);
     } catch (...) {
       throw NotBijectiveAffineIndexMapError(self->mod, index_map);
     }
     // old block vars written in terms of new block vars
     ffi::Array<PrimExpr> inversed_new_block_vars =
-        inverse_index_map->MapIndices(new_block_vars, &analyzer);
+        inverse_index_map->MapIndices(new_block_vars, analyzer);
     for (int i = 0, n = block_vars.size(); i < n; ++i) {
-      inverse_subst_map.Set(Downcast<Var>(block_vars[i]), inversed_new_block_vars[i]);
+      inverse_subst_map.Set(block_vars[i].as_or_throw<Var>(), inversed_new_block_vars[i]);
     }
   }
   SBlock new_block =
-      Downcast<SBlock>(Substitute(ffi::GetRef<SBlock>(block_ptr), inverse_subst_map));
+      Substitute(ffi::GetRef<SBlock>(block_ptr), inverse_subst_map).as_or_throw<SBlock>();
   new_block.CopyOnWrite()->iter_vars = new_block_iters;
-  new_block = Downcast<SBlock>(BlockBufferAccessSimplifier::Simplify(new_block, &analyzer));
+  new_block = BlockBufferAccessSimplifier::Simplify(new_block, analyzer).as_or_throw<SBlock>();
 
   // Step 5.3: Create outer loops for each new block iter.
 
   // Make new loop vars
   ffi::Array<PrimExpr> new_loop_vars;
   for (int i = 0; i < static_cast<int>(new_block_iters.size()); ++i) {
-    new_loop_vars.push_back(Var("ax" + std::to_string(i), new_block_iters[i]->var.dtype()));
+    new_loop_vars.push_back(
+        Var("ax" + std::to_string(i), new_block_iters[i]->var.ty()).as_or_throw<PrimExpr>());
   }
 
   // Make new block realize
@@ -1472,8 +1491,8 @@ void TransformBlockLayout(ScheduleState self, const StmtSRef& block_sref,
   // Generate outer loops
   Stmt body = ffi::GetRef<Stmt>(new_block_realize);
   for (int i = static_cast<int>(new_loop_vars.size()) - 1; i >= 0; --i) {
-    body = For(Downcast<Var>(new_loop_vars[i]), 0, new_block_iter_range[i], ForKind::kSerial,
-               std::move(body));
+    body = For(new_loop_vars[i].as_or_throw<PrimVar>(), 0, new_block_iter_range[i],
+               ForKind::kSerial, std::move(body));
   }
 
   // Step 6: Do the actual replacement
@@ -1482,89 +1501,6 @@ void TransformBlockLayout(ScheduleState self, const StmtSRef& block_sref,
         << "Invalid block to loop replacement due to layout transform " << index_map;
   }
   self->Replace(scope_sref, body, {{block, new_block}});
-}
-
-class BufferAxisSeparatorMutator : private ReplaceBufferMutator {
- public:
-  static SBlock Mutate(const SBlock& scope_block, const Buffer& old_buffer, Buffer new_buffer,
-                       ffi::Map<SBlock, SBlock>* block_sref_reuse) {
-    BufferAxisSeparatorMutator mutator(old_buffer, std::move(new_buffer), block_sref_reuse);
-    return Downcast<SBlock>(mutator.VisitStmt(scope_block));
-  }
-
- private:
-  BufferAxisSeparatorMutator(const Buffer& old_buffer, Buffer new_buffer,
-                             ffi::Map<SBlock, SBlock>* block_sref_reuse)
-      : ReplaceBufferMutator(old_buffer, new_buffer, block_sref_reuse) {}
-
-  MatchBufferRegion VisitMatchBufferRegion(const MatchBufferRegion& match_buffer) final {
-    auto it = buffer_var_map_.find(match_buffer->source->buffer->data.get());
-    if (it != buffer_var_map_.end()) {
-      const Buffer& new_source_buffer = it->second;
-      Buffer new_target_buffer = match_buffer->buffer;
-
-      if (new_target_buffer->shape.size() == new_source_buffer->shape.size()) {
-        new_target_buffer.CopyOnWrite()->axis_separators = new_source_buffer->axis_separators;
-      } else {
-        new_target_buffer.CopyOnWrite()->axis_separators = ffi::Array<IntImm>(
-            new_source_buffer->axis_separators.size(), IntImm(DataType::Int(32), 0));
-        LOG(WARNING) << "Buffer view " << new_target_buffer
-                     << " has different dimensionality than backing buffer " << new_source_buffer
-                     << ".  The `axis_separators` for " << new_target_buffer << "."
-                     << "`axis_separators` for the view might be incorrect.";
-      }
-      buffer_var_map_[new_target_buffer->data.get()] = new_target_buffer;
-      return MatchBufferRegion(new_target_buffer,
-                               BufferRegion(new_source_buffer, match_buffer->source->region));
-    }
-    return match_buffer;
-  }
-};
-
-void SetAxisSeparator(ScheduleState self, const StmtSRef& block_sref, int buffer_index,
-                      BufferIndexType buffer_index_type,
-                      const ffi::Array<IntImm>& axis_separators) {
-  const SBlockNode* block_ptr = TVM_SREF_TO_SBLOCK(block_sref);
-  Buffer old_buffer =
-      GetNthAccessBuffer(self, ffi::GetRef<SBlock>(block_ptr), buffer_index, buffer_index_type);
-  auto [defining_site_sref, is_alloc] = GetBufferDefiningSite(block_sref, old_buffer);
-  if (defining_site_sref.defined() && !is_alloc) {
-    throw BufferIsSubregionError(self->mod, old_buffer);
-  }
-
-  StmtSRef scope_sref = defining_site_sref.defined()
-                            ? defining_site_sref.value()
-                            : GetScopeRoot(self, block_sref, /*require_stage_pipeline=*/false);
-  const SBlockNode* scope_block = TVM_SREF_TO_SBLOCK(scope_sref);
-
-  // Step 1: Check and update axis_separators of the buffer.
-  Buffer new_buffer = old_buffer;
-  new_buffer.CopyOnWrite()->axis_separators = axis_separators;
-
-  ffi::Map<SBlock, SBlock> block_sref_reuse;
-
-  // Step 2: Rewrite alloc_buffer of the block or buffer_map of the PrimFunc.
-  SBlock new_scope_block = BufferAxisSeparatorMutator::Mutate(
-      ffi::GetRef<SBlock>(scope_block), old_buffer, new_buffer, &block_sref_reuse);
-  if (!defining_site_sref.defined()) {
-    // mutate buffer_map of the PrimFunc
-    GlobalVar g_var;
-    GetRootPrimFunc(self->mod, scope_block, &g_var);
-    IRModuleNode* new_mod = self->mod.CopyOnWrite();
-    ffi::MapObj* new_map = new_mod->functions.CopyOnWrite();
-    PrimFunc ref_new_func = Downcast<PrimFunc>(std::move(new_map->at(g_var)));
-    PrimFuncNode* new_func = ref_new_func.CopyOnWrite();
-    ffi::MapObj* new_buffer_map = new_func->buffer_map.CopyOnWrite();
-    for (auto it = new_buffer_map->begin(); it != new_buffer_map->end(); ++it) {
-      if ((*it).second.same_as(old_buffer)) {
-        (*it).second = new_buffer;
-      }
-    }
-    new_map->at(g_var) = std::move(ref_new_func);
-  }
-
-  // Step 4: Replace the scope block with the new block
-  self->Replace(scope_sref, new_scope_block, block_sref_reuse);
 }
 
 /******** InstructionKind Registration ********/
@@ -1579,18 +1515,18 @@ struct TransformLayoutTraits : public UnpackedInstTraits<TransformLayoutTraits> 
   static constexpr size_t kNumDecisions = 0;
 
   static void UnpackedApplyToSchedule(Schedule sch, SBlockRV block_rv, IndexMap index_map,
-                                      Integer buffer_index, Integer buffer_index_type,
+                                      IntImm buffer_index, IntImm buffer_index_type,
                                       ffi::Optional<IndexMap> pad_value,
-                                      Bool assume_injective_transform) {
-    return sch->TransformLayout(block_rv, buffer_index.IntValue(),
+                                      IntImm assume_injective_transform) {
+    return sch->TransformLayout(block_rv, buffer_index->value,
                                 static_cast<BufferIndexType>(buffer_index_type->value), index_map,
-                                pad_value, assume_injective_transform.operator bool());
+                                pad_value, assume_injective_transform->value != 0);
   }
 
   static ffi::String UnpackedAsPython(ffi::Array<ffi::String> outputs, ffi::String block_rv,
-                                      IndexMap index_map, Integer buffer_index,
-                                      Integer buffer_index_type, ffi::Optional<IndexMap> pad_value,
-                                      Bool assume_injective_transform) {
+                                      IndexMap index_map, IntImm buffer_index,
+                                      IntImm buffer_index_type, ffi::Optional<IndexMap> pad_value,
+                                      IntImm assume_injective_transform) {
     PythonAPICall py("transform_layout");
     py.Input("block", block_rv);
 
@@ -1600,7 +1536,7 @@ struct TransformLayoutTraits : public UnpackedInstTraits<TransformLayoutTraits> 
     py.Input("buffer", os.str());
     py.Input("index_map", index_map->ToPythonString());
     py.Input("pad_value", pad_value ? pad_value.value()->ToPythonString() : "None");
-    py.Input("assume_injective_transform", assume_injective_transform.operator bool());
+    py.Input("assume_injective_transform", assume_injective_transform->value != 0);
 
     return py.Str();
   }
@@ -1623,12 +1559,13 @@ struct TransformLayoutTraits : public UnpackedInstTraits<TransformLayoutTraits> 
   }
 
   static ffi::Array<Any> AttrsFromJSON(const ffi::ObjectRef& attrs_record_) {
-    ffi::Array<Any> attrs_record = Downcast<ffi::Array<Any>>(attrs_record_);
+    ffi::Array<Any> attrs_record = attrs_record_.as_or_throw<ffi::Array<Any>>();
     ffi::Array<Any> attrs;
     attrs.push_back(attrs_record[0]);
     attrs.push_back(attrs_record[1]);
     if (attrs_record[2] != nullptr) {
-      attrs.push_back(ffi::FromJSONGraph(ffi::json::Parse(Downcast<ffi::String>(attrs_record[2]))));
+      attrs.push_back(
+          ffi::FromJSONGraph(ffi::json::Parse(attrs_record[2].as_or_throw<ffi::String>())));
     } else {
       attrs.push_back(attrs_record[2]);
     }
@@ -1672,46 +1609,11 @@ struct TransformBlockLayoutTraits : public UnpackedInstTraits<TransformBlockLayo
   }
 
   static ffi::Array<Any> AttrsFromJSON(const ffi::ObjectRef& attrs_record_) {
-    ffi::Array<Any> attrs_record = Downcast<ffi::Array<Any>>(attrs_record_);
+    ffi::Array<Any> attrs_record = attrs_record_.as_or_throw<ffi::Array<Any>>();
     ffi::Array<Any> attrs;
-    attrs.push_back(ffi::FromJSONGraph(ffi::json::Parse(Downcast<ffi::String>(attrs_record[0]))));
+    attrs.push_back(
+        ffi::FromJSONGraph(ffi::json::Parse(attrs_record[0].as_or_throw<ffi::String>())));
     return attrs;
-  }
-
-  template <typename>
-  friend struct ::tvm::s_tir::UnpackedInstTraits;
-};
-
-struct SetAxisSeparatorTraits : public UnpackedInstTraits<SetAxisSeparatorTraits> {
-  static constexpr const char* kName = "SetAxisSeparator";
-  static constexpr bool kIsPure = false;
-
- private:
-  static constexpr size_t kNumInputs = 1;
-  static constexpr size_t kNumAttrs = 3;
-  static constexpr size_t kNumDecisions = 0;
-
-  static void UnpackedApplyToSchedule(Schedule sch, SBlockRV block_rv, Integer buffer_index,
-                                      Integer buffer_index_type,
-                                      ffi::Array<IntImm> axis_separators) {
-    return sch->SetAxisSeparator(block_rv, buffer_index.IntValue(),
-                                 static_cast<BufferIndexType>(buffer_index_type->value),
-                                 axis_separators);
-  }
-
-  static ffi::String UnpackedAsPython(ffi::Array<ffi::String> outputs, ffi::String block_rv,
-                                      Integer buffer_index, Integer buffer_index_type,
-                                      ffi::Array<IntImm> axis_separators) {
-    PythonAPICall py("set_axis_separator");
-    py.Input("block", block_rv);
-
-    std::ostringstream os;
-    os << "(\"" << BufferIndexType2Str(static_cast<BufferIndexType>(buffer_index_type->value))
-       << "\", " << buffer_index << ")";
-    py.Input("buffer", os.str());
-
-    py.Input("axis_separators", axis_separators);
-    return py.Str();
   }
 
   template <typename>
@@ -1720,7 +1622,6 @@ struct SetAxisSeparatorTraits : public UnpackedInstTraits<SetAxisSeparatorTraits
 
 TVM_REGISTER_INST_KIND_TRAITS(TransformLayoutTraits);
 TVM_REGISTER_INST_KIND_TRAITS(TransformBlockLayoutTraits);
-TVM_REGISTER_INST_KIND_TRAITS(SetAxisSeparatorTraits);
 
 }  // namespace s_tir
 }  // namespace tvm

@@ -17,9 +17,9 @@
  * under the License.
  */
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/runtime/logging.h>
 #include <tvm/s_tir/meta_schedule/postproc.h>
 #include <tvm/s_tir/stmt.h>
-#include <tvm/runtime/logging.h>
 
 #include <algorithm>
 
@@ -27,6 +27,7 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 namespace meta_schedule {
 
 using s_tir::LoopRV;

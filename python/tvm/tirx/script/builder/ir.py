@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# ruff: noqa: RUF005
 """IRBuilder for TIR"""
 
 import contextlib
@@ -22,27 +21,33 @@ import functools
 import inspect
 import threading
 from collections.abc import Callable
+from functools import partial
 from numbers import Integral
-from typing import Any, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar, Union
 
 # isort: off
 from typing import Literal
 
 # isort: on
 
-import tvm_ffi
 from tvm_ffi.core import String
 
-from tvm import ir, tirx
-from tvm.ir import Type
+from tvm import DataType, ir
+from tvm import tirx as tir
+from tvm.ir import Call, TensorLoad, Type, is_prim_expr
+from tvm.ir import register_op_attr as _register_op_attr
 from tvm.ir.base import deprecated
 from tvm.runtime import convert
+from tvm.script.ir_builder.base import IRBuilder
+from tvm.script.ir_builder.ir import meta_var
 from tvm.target import Target
 
 # pylint: disable=unused-import
 from tvm.target.codegen import llvm_lookup_intrinsic_id
-from tvm.tirx import Buffer, BufferRegion, IndexMap, PrimExpr, type_annotation
+from tvm.tirx import Buffer, BufferRegion, Expr, IndexMap, is_buffer_var, type_annotation
+from tvm.tirx import _ffi_api as _tirx_ffi_api
 from tvm.tirx import op as _tir_op
+from tvm.tirx.exec_scope import ExecScope, ScopeIdDef, Var
 
 # import tirx.expr for direct ir construction to pass structural_equal comparison
 from tvm.tirx.expr import (
@@ -56,7 +61,6 @@ from tvm.tirx.expr import (
     And,
     Broadcast,
     BufferLoad,
-    Call,
     CallEffectKind,
     Cast,
     CommReducer,
@@ -72,25 +76,179 @@ from tvm.tirx.expr import (
     Mul,
     Not,
     Or,
-    ProducerLoad,
     Ramp,
     Reduce,
     Select,
     Shuffle,
-    SizeVar,
     StringImm,
     Sub,
-    Var,
 )
-from tvm.tirx.generic import cast
+from tvm.tirx.layout import (
+    ComposeLayout,
+    Iter,
+    Layout,
+    R,
+    S,
+    TileLayout,
+    wg_local_layout,
+)
 
-from . import _ffi_api, frame
+from . import _ffi_api, frame, utils
 from .external_kernel import call_kernel
 
 # pylint: enable=unused-import
 
 
+def cast(value, dtype, span=None):
+    """Cast an expression to the requested data type."""
+    return _tirx_ffi_api._cast(dtype, value, span)  # type: ignore[attr-defined]
+
+
+def _current_s_tir() -> bool:
+    """Return True if the innermost enclosing PrimFuncFrame has ``s_tir=True``.
+
+    Gates the parser's default layout fill: ``s_tir=True`` PrimFuncs leave
+    ``layout=None`` (so s_tir-style passes that don't touch layout round-trip
+    cleanly); ``s_tir=False`` (default, tirx) get ``DefaultLayout(shape)``.
+    """
+    from tvm.script.ir_builder.base import IRBuilder  # local import to avoid cycle
+
+    if not IRBuilder.is_in_scope():
+        return False
+    builder = IRBuilder.current()
+    for f in reversed(list(builder.frames)):
+        if isinstance(f, frame.PrimFuncFrame):
+            return bool(f.s_tir)
+    return False
+
+
+def _get_layout(layout: str | Layout | None, shape: list[Expr], scope: str) -> Layout | None:
+    if layout is None:
+        return None
+    if isinstance(layout, Layout):
+        return layout
+    assert isinstance(layout, str)
+    if layout == "default":
+        if _current_s_tir():
+            return None
+        if scope in ["trn.sbuf", "trn.psum"]:
+            return None
+        return TileLayout(S[tuple(shape)])
+    shape = tuple(shape)
+    if scope == "trn.sbuf":
+        layout = TileLayout.trainium(layout, shape)
+    elif scope == "trn.psum":
+        layout = TileLayout.trainium(layout, shape).to_psum()
+    return layout
+
+
+def _normalize_prim_type(dtype) -> ir.PrimType:
+    if isinstance(dtype, ir.PrimType):
+        return dtype
+    dtype_str = getattr(dtype, "_dtype_str", None)
+    if dtype_str is not None:
+        return ir.PrimType(dtype_str)
+    if callable(dtype):
+        value = dtype()
+        ty = getattr(value, "ty", None)
+        if isinstance(ty, ir.PrimType):
+            return ty
+        type_annotation = getattr(value, "type_annotation", None)
+        if isinstance(type_annotation, ir.PrimType):
+            return type_annotation
+    return ir.PrimType(dtype)
+
+
+def _get_elem_offset(elem_offset, byte_offset, dtype: str):
+    assert elem_offset is None or byte_offset is None, (
+        "elem_offset and byte_offset cannot be set at the same time"
+    )
+    if elem_offset is not None:
+        return elem_offset
+    if byte_offset is None:
+        return None
+    return byte_offset * 8 // (DataType(_normalize_prim_type(dtype).dtype).bits)
+
+
 _block_name_suffix = threading.local()
+_meta_construction_state = threading.local()
+_THIS_FILE = __file__
+
+
+class _MetaResourceRecord:
+    """Resource created while constructing a meta_class instance."""
+
+    def __init__(
+        self, value: Any, filename: str, lineno: int, colno: int | None, code: str
+    ) -> None:
+        self.value = value
+        self.filename = filename
+        self.lineno = lineno
+        self.colno = colno
+        self.code = code
+
+
+class _MetaConstructionScope:
+    """Thread-local construction scope for a single meta_class __init__ call."""
+
+    def __init__(self, instance: Any, cls: type) -> None:
+        self.instance = instance
+        self.cls = cls
+        self.created: list[_MetaResourceRecord] = []
+
+    def record(self, value: Any, frame_info: inspect.FrameInfo) -> None:
+        positions = getattr(frame_info, "positions", None)
+        colno = None
+        if positions is not None and positions.col_offset is not None:
+            colno = positions.col_offset + 1
+        code = frame_info.code_context[0].strip() if frame_info.code_context else ""
+        self.created.append(
+            _MetaResourceRecord(
+                value=value,
+                filename=frame_info.filename,
+                lineno=frame_info.lineno,
+                colno=colno,
+                code=code,
+            )
+        )
+
+
+def _meta_construction_stack() -> list[_MetaConstructionScope]:
+    stack = getattr(_meta_construction_state, "stack", None)
+    if stack is None:
+        stack = []
+        _meta_construction_state.stack = stack
+    return stack
+
+
+def _current_meta_construction_scope() -> _MetaConstructionScope | None:
+    stack = _meta_construction_stack()
+    return stack[-1] if stack else None
+
+
+@contextlib.contextmanager
+def _with_meta_construction_scope(instance: Any, cls: type):
+    scope = _MetaConstructionScope(instance, cls)
+    stack = _meta_construction_stack()
+    stack.append(scope)
+    try:
+        yield scope
+    finally:
+        stack.pop()
+
+
+def _record_meta_resource(value: Any, skip_frames: int = 2) -> None:
+    scope = _current_meta_construction_scope()
+    if scope is not None:
+        stack = inspect.stack(context=1)
+        frame_info = None
+        for candidate in stack[2:]:
+            if candidate.filename != _THIS_FILE:
+                frame_info = candidate
+                break
+        if frame_info is None:
+            frame_info = stack[min(skip_frames + 1, len(stack) - 1)]
+        scope.record(value, frame_info)
 
 
 def _get_sblock_name_suffix() -> str:
@@ -120,22 +278,24 @@ def block_name_suffix_context(block_suffix: str):
 
 
 def buffer(
-    shape: list[PrimExpr] | tuple[PrimExpr] | PrimExpr | Integral,
+    shape: list[Expr] | tuple[Expr] | Expr | Integral,
     dtype: str = "float32",
     data: Var = None,
-    strides: list[PrimExpr] | None = None,
-    elem_offset: PrimExpr = None,
+    strides: list[Expr] | None = None,
+    elem_offset: Expr = None,
+    byte_offset: Expr = None,
     scope: str = "global",
     align: int = 0,
     offset_factor: int = 0,
-    buffer_type: str = "",
-    axis_separators: list[int] | None = None,
+    layout: str | Layout | None = "default",
+    allocated_addr: int | tuple[int, ...] | None = None,
+    buffer_name: str = "",
 ) -> Buffer:
     """The buffer declaration function.
 
     Parameters
     ----------
-    shape : Union[List[PrimExpr], Tuple[PrimExpr], PrimExpr, Integral]
+    shape : Union[List[Expr], Tuple[Expr], Expr, Integral]
         The type of the buffer prior to flattening.
 
     dtype : str
@@ -144,10 +304,10 @@ def buffer(
     data : Var
         The pointer to the head of the data.
 
-    strides : List[PrimExpr]
+    strides : List[Expr]
         The strides of each dimension.
 
-    elem_offset : PrimExpr
+    elem_offset : Expr
         The offset in terms of number of dtype elements (including lanes).
 
     scope : str
@@ -159,34 +319,36 @@ def buffer(
     offset_factor : int
         The factor of elem_offset field.
 
-    buffer_type : str
-        The buffer type.
-
-    axis_separators : List[int]
-        The separators between input axes when generating flattened output axes.
+    buffer_name : str
+        The name of the buffer.
 
     Returns
     -------
     res : Buffer
         The declared buffer.
     """
-    shape = (shape,) if isinstance(shape, PrimExpr | Integral) else shape
+    shape = (shape,) if is_prim_expr(shape) or isinstance(shape, Integral) else shape
+    shape = tuple(shape)
     if strides is not None:
         strides = [Var(s, "int32") if isinstance(s, str) else s for s in strides]
     else:
         strides = []
+    if allocated_addr is None:
+        allocated_addr = []
+    if not isinstance(allocated_addr, list | tuple):
+        allocated_addr = [allocated_addr]
     return _ffi_api.Buffer(  # type: ignore[attr-defined] # pylint: disable=no-member
         shape,
         dtype,
-        "",
+        buffer_name,
         data,
         strides,
-        elem_offset,
+        _get_elem_offset(elem_offset, byte_offset, dtype),
         scope,
         align,
         offset_factor,
-        buffer_type,
-        axis_separators,
+        _get_layout(layout, shape, scope),
+        allocated_addr,
     )
 
 
@@ -195,22 +357,37 @@ def buffer_decl(*args, **kwargs):
     return buffer(*args, **kwargs)
 
 
-def prim_func(is_private: bool = False) -> frame.PrimFuncFrame:
+def prim_func(
+    is_private: bool = False,
+    s_tir: bool = False,
+    persistent: bool = False,
+    *,
+    private: bool | None = None,
+) -> frame.PrimFuncFrame:
     """The primitive function statement.
 
     Parameters
     ----------
     is_private : bool
-        Whether the PrimFunc is annotated as private
-        (if yes, it does not have a global symbol assigned;
-        otherwise, the global symbol is the PrimFunc's name)
+        Whether the PrimFunc is annotated as private.
+    s_tir : bool
+        Whether this PrimFunc uses s_tir (apache-derived TIR) semantics:
+        parser fills layout=None on buffers, ScriptComplete wraps body in a
+        root SBlock. Default (False) selects tirx semantics: parser fills
+        ``DefaultLayout(shape)`` and no root-block wrapping.
+    persistent : bool
+        Whether this is a persistent kernel.
+    private : bool
+        Alias for ``is_private`` (used in decorator syntax).
 
     Returns
     -------
     res : frame.PrimFuncFrame
         The PrimFuncFrame.
     """
-    return _ffi_api.PrimFunc(is_private)  # type: ignore[attr-defined] # pylint: disable=no-member
+    if private is not None:
+        is_private = private
+    return _ffi_api.PrimFunc(is_private, s_tir, persistent)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
 def arg(name: str, obj: Var | Buffer) -> Var | Buffer:
@@ -254,7 +431,7 @@ def func_attr(attrs: dict[str, Any]) -> None:
     _ffi_api.FuncAttrs(attrs)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
-def func_ret(ret_type: Type) -> Type:
+def func_ret(ret_type: Type | None) -> Type:
     """The PrimFunc return type statement.
 
     Parameters
@@ -267,21 +444,34 @@ def func_ret(ret_type: Type) -> Type:
     res : Type
         The return type.
     """
+    if ret_type is None:
+        ret_type = Type.missing()
     return _ffi_api.FuncRet(ret_type)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
+def Tuple(*fields: Type) -> Type:  # pylint: disable=invalid-name
+    """Construct a tuple type for a TIRx function or binding annotation."""
+    normalized_fields = []
+    for field in fields:
+        if callable(field) and not isinstance(field, Expr):
+            field = field()
+        if isinstance(field, Expr):
+            field = field.ty
+        normalized_fields.append(field)
+    return ir.TupleType(normalized_fields)
+
+
 def match_buffer(
-    param: Var | BufferLoad | BufferRegion,
-    shape: list[PrimExpr] | tuple[PrimExpr] | PrimExpr | Integral = None,
+    param: Var | TensorLoad | BufferRegion,
+    shape: list[Expr] | tuple[Expr] | Expr | Integral = None,
     dtype: str = "float32",
     data: Var = None,
-    strides: list[PrimExpr] | None = None,
-    elem_offset: PrimExpr = None,
+    strides: list[Expr] | None = None,
+    elem_offset: Expr = None,
     scope: str = "global",
     align: int = -1,
     offset_factor: int = 0,
-    buffer_type: str = "default",
-    axis_separators: list[int] | None = None,
+    layout: str | Layout | None = "default",
 ) -> Buffer:
     """The buffer match function.
 
@@ -303,10 +493,10 @@ def match_buffer(
 
     Parameters
     ----------
-    param : Union[Var, BufferLoad, BufferRegion]
+    param : Union[Var, TensorLoad, BufferRegion]
         The parameter of the PrimFunc to match.
 
-    shape : Union[List[PrimExpr], Tuple[PrimExpr], PrimExpr, Integral]
+    shape : Union[List[Expr], Tuple[Expr], Expr, Integral]
         The type of the buffer prior to flattening.
 
     dtype : str
@@ -315,10 +505,10 @@ def match_buffer(
     data : Var
         The pointer to the head of the data.
 
-    strides : List[PrimExpr]
+    strides : List[Expr]
         The strides of each dimension.
 
-    elem_offset : PrimExpr
+    elem_offset : Expr
         The offset in terms of number of dtype elements (including lanes).
 
     scope : str
@@ -330,11 +520,8 @@ def match_buffer(
     offset_factor : int
         The factor of elem_offset field.
 
-    buffer_type : str
-        The buffer type.
-
-    axis_separators : List[int]
-        The separators between input axes when generating flattened output axes.
+    layout: Optional[Union[str, Layout]]
+        The layout of the buffer.
 
     Returns
     -------
@@ -343,13 +530,13 @@ def match_buffer(
     """
     if shape is None:
         if isinstance(param, BufferRegion):
-            dtype = param.buffer.dtype
+            dtype = param.buffer.ty.dtype
             shape = [region.extent for region in param.region]
         else:
             raise ValueError("Shape must be specified when binding input param")
-    shape = (shape,) if isinstance(shape, PrimExpr | Integral) else shape
+    shape = (shape,) if is_prim_expr(shape) or isinstance(shape, Integral) else shape
     if strides is not None:
-        idx_dtype = shape[0].dtype if isinstance(shape[0], PrimExpr) else "int32"
+        idx_dtype = shape[0].ty if is_prim_expr(shape[0]) else "int32"
         strides = [Var(s, idx_dtype) if isinstance(s, str) else s for s in strides]
     else:
         strides = []
@@ -363,12 +550,11 @@ def match_buffer(
         scope,
         align,
         offset_factor,
-        buffer_type,
-        axis_separators,
+        _get_layout(layout, shape, scope),
     )
 
 
-def sblock(name: str = "", no_realize: bool = False) -> frame.SBlockFrame:
+def sblock(name: str = "", no_realize: bool = False, exec_scope: str = "") -> frame.SBlockFrame:
     """The sblock declaration statement.
 
     Parameters
@@ -379,15 +565,179 @@ def sblock(name: str = "", no_realize: bool = False) -> frame.SBlockFrame:
     no_realize : bool
         The flag whether to construct SBlockRealize or SBlock.
 
+    exec_scope : str
+        The execution scope of the block.
+
     Returns
     -------
     res : frame.SBlockFrame
         The SBlockFrame.
     """
+    if isinstance(name, list):
+        # tir+
+        return _ffi_api.ScopeSlice(name, no_realize)
     block_suffix = _get_sblock_name_suffix()
     if block_suffix and name:
         name = name + block_suffix
-    return _ffi_api.Block(name, no_realize)  # type: ignore[attr-defined] # pylint: disable=no-member
+    return _ffi_api.Block(name, no_realize, exec_scope)  # type: ignore[attr-defined] # pylint: disable=no-member
+
+
+def device_entry() -> None:
+    """Mark the device-region entry within the enclosing PrimFunc body.
+
+    Flat marker (no ``with``). Subsequent statements in the function body
+    accumulate into an ``AttrStmt("tirx.device_entry", True, body=...)``;
+    the wrapping is closed by the PrimFunc frame at function end.
+
+    Anything written before this marker is host code (e.g. ``T.match_buffer``);
+    anything after is device code.
+
+    Example::
+
+        @T.prim_func
+        def kernel(...):
+            A = T.match_buffer(...)
+            T.device_entry()           # device region starts here
+            bx = T.cta_id([SM_COUNT])  # standalone scope-id def
+            ...
+    """
+    attr_frame = _ffi_api.DeviceEntry()  # type: ignore[attr-defined] # pylint: disable=no-member
+    attr_frame.__enter__()
+    # No return: the frame is registered on the IRBuilder stack; the
+    # PrimFunc frame's exit drains it.
+
+
+def elected():
+    """Stub that rejects the removed ``T.elected()`` sugar.
+
+    Write the explicit form instead::
+
+        if T.cuda.elect_sync():
+            ...                         # thread is the default scope
+    """
+    raise RuntimeError(
+        "T.elected() is no longer available. Write explicitly: "
+        "`if T.cuda.elect_sync(): ...` (thread is the default scope)"
+    )
+
+
+def scope_id(
+    extents: list[Expr | int] | None, parent: str, cur: str, dtype: str = "int32"
+) -> Var | list[Var]:
+    ret = _ffi_api.ScopeId(extents, parent, "T.scope_id", cur, dtype)  # type: ignore[attr-defined] # pylint: disable=no-member
+    if len(ret) == 1:
+        return ret[0]
+    return ret
+
+
+def cluster_id(extents: list[Expr | int] | None = None, dtype: str = "int32") -> Var | list[Var]:
+    """Define a kernel→cluster scope id. Pass ``None`` (the default) to defer the
+    extent; it will be inferred at LowerTIRx from sibling ScopeIdDef closure.
+
+    ``dtype`` selects the dtype of the introduced vars (``"int32"`` or ``"uint32"``)."""
+    ret = _ffi_api.ClusterId(extents, "kernel", dtype)  # type: ignore[attr-defined] # pylint: disable=no-member
+    if len(ret) == 1:
+        return ret[0]
+    return ret
+
+
+def cta_id(
+    extents: list[Expr | int] | None = None, preferred=None, dtype: str = "int32"
+) -> Var | list[Var]:
+    """Define a kernel→cta scope id. Pass ``None`` (the default) to defer the
+    extent; it will be inferred at LowerTIRx from sibling ScopeIdDef closure.
+
+    ``dtype`` selects the dtype of the introduced vars (``"int32"`` or ``"uint32"``)."""
+    ret = _ffi_api.CtaId(extents, "kernel", preferred, dtype)  # type: ignore[attr-defined] # pylint: disable=no-member
+    if len(ret) == 1:
+        return ret[0]
+    return ret
+
+
+def cta_id_in_cluster(
+    extents: list[Expr | int] | None = None, preferred=None, dtype: str = "int32"
+) -> Var | list[Var]:
+    """Define a cluster→cta scope id. Pass ``None`` (the default) to defer the
+    extent; it will be inferred at LowerTIRx from sibling ScopeIdDef closure.
+
+    ``dtype`` selects the dtype of the introduced vars (``"int32"`` or ``"uint32"``)."""
+    ret = _ffi_api.CtaId(extents, "cluster", preferred, dtype)  # type: ignore[attr-defined] # pylint: disable=no-member
+    if len(ret) == 1:
+        return ret[0]
+    return ret
+
+
+def cta_id_in_pair(dtype: str = "int32") -> Var:
+    ret = _ffi_api.CtaIdInPair(dtype)  # type: ignore[attr-defined] # pylint: disable=no-member
+    return ret[0]
+
+
+def warpgroup_id(extents: list[Expr | int] | None = None, dtype: str = "int32") -> Var | list[Var]:
+    """Define a cta→warpgroup scope id. Pass ``None`` (the default) to defer
+    the extent; it will be inferred at LowerTIRx from sibling closure.
+
+    ``dtype`` selects the dtype of the introduced vars (``"int32"`` or ``"uint32"``)."""
+    ret = _ffi_api.WarpgroupId(extents, "cta", dtype)  # type: ignore[attr-defined] # pylint: disable=no-member
+    if len(ret) == 1:
+        return ret[0]
+    return ret
+
+
+def warp_id(extents: list[Expr | int] | None = None, dtype: str = "int32") -> Var | list[Var]:
+    """Define a cta→warp scope id. Pass ``None`` (the default) to defer the
+    extent; it will be inferred at LowerTIRx from sibling closure.
+
+    ``dtype`` selects the dtype of the introduced vars (``"int32"`` or ``"uint32"``)."""
+    ret = _ffi_api.WarpId(extents, "cta", dtype)  # type: ignore[attr-defined] # pylint: disable=no-member
+    if len(ret) == 1:
+        return ret[0]
+    return ret
+
+
+def warp_id_in_wg(extents: list[Expr | int] | None = None, dtype: str = "int32") -> Var | list[Var]:
+    """Define a warpgroup→warp scope id. Pass ``None`` (the default) to defer
+    the extent; it will be inferred at LowerTIRx from sibling closure.
+
+    ``dtype`` selects the dtype of the introduced vars (``"int32"`` or ``"uint32"``)."""
+    ret = _ffi_api.WarpId(extents, "warpgroup", dtype)  # type: ignore[attr-defined] # pylint: disable=no-member
+    if len(ret) == 1:
+        return ret[0]
+    return ret
+
+
+def lane_id(extents: list[Expr | int] | None = None, dtype: str = "int32") -> Var | list[Var]:
+    """Define a warp→thread scope id. Pass ``None`` (the default) to defer the
+    extent; it will be inferred at LowerTIRx from sibling closure.
+
+    ``dtype`` selects the dtype of the introduced vars (``"int32"`` or ``"uint32"``)."""
+    ret = _ffi_api.ThreadId(extents, "warp", dtype)  # type: ignore[attr-defined] # pylint: disable=no-member
+    if len(ret) == 1:
+        return ret[0]
+    return ret
+
+
+def thread_id(extents: list[Expr | int] | None = None, dtype: str = "int32") -> Var | list[Var]:
+    """Define a cta→thread scope id. Pass ``None`` (the default) to defer the
+    extent; it will be inferred at LowerTIRx from sibling closure.
+
+    ``dtype`` selects the dtype of the introduced vars (``"int32"`` or ``"uint32"``)."""
+    ret = _ffi_api.ThreadId(extents, "cta", dtype)  # type: ignore[attr-defined] # pylint: disable=no-member
+    if len(ret) == 1:
+        return ret[0]
+    return ret
+
+
+def thread_id_in_wg(
+    extents: list[Expr | int] | None = None, dtype: str = "int32"
+) -> Var | list[Var]:
+    """Define a warpgroup→thread scope id. Pass ``None`` (the default) to defer
+    the extent; it will be inferred at LowerTIRx from sibling closure.
+
+    ``dtype`` selects the dtype of the introduced vars (``"int32"`` or ``"uint32"``)."""
+    ret = _ffi_api.ThreadId(extents, "warpgroup", dtype)  # type: ignore[attr-defined] # pylint: disable=no-member
+    if len(ret) == 1:
+        return ret[0]
+    return ret
 
 
 def init() -> frame.BlockInitFrame:
@@ -401,12 +751,12 @@ def init() -> frame.BlockInitFrame:
     return _ffi_api.Init()  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
-def where(predicate: PrimExpr | int) -> None:
+def where(predicate: Expr | int) -> None:
     """The block predicate statement.
 
     Parameters
     ----------
-    predicate : Union[PrimExpr, Literal[0, 1]]
+    predicate : Union[Expr, Literal[0, 1]]
         The predicate condition.
     """
     if isinstance(predicate, bool):
@@ -419,12 +769,12 @@ def where(predicate: PrimExpr | int) -> None:
     _ffi_api.Where(predicate)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
-def reads(*buffer_slices: list[BufferRegion | BufferLoad]) -> None:
+def reads(*buffer_slices: list[BufferRegion | TensorLoad]) -> None:
     """The block buffer region reading statement.
 
     Parameters
     ----------
-    buffer_slices : List[Union[BufferRegion, BufferLoad]]
+    buffer_slices : List[Union[BufferRegion, TensorLoad]]
         The array of buffer regions to read.
     """
     if len(buffer_slices) == 1:
@@ -439,12 +789,12 @@ def reads(*buffer_slices: list[BufferRegion | BufferLoad]) -> None:
     _ffi_api.Reads(buffer_slices)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
-def writes(*buffer_slices: list[BufferRegion | BufferLoad]) -> None:
+def writes(*buffer_slices: list[BufferRegion | TensorLoad]) -> None:
     """The block buffer region writing statement.
 
     Parameters
     ----------
-    buffer_slices : List[Union[BufferRegion, BufferLoad]]
+    buffer_slices : List[Union[BufferRegion, TensorLoad]]
         The array of buffer regions to write.
     """
     if len(buffer_slices) == 1:
@@ -460,7 +810,7 @@ def writes(*buffer_slices: list[BufferRegion | BufferLoad]) -> None:
 
 
 def sblock_attr(attrs: dict[str, Any]) -> None:
-    """The block annotation statement.
+    """The block annotation statement (for non-tirx SBlock usage).
 
     Parameters
     ----------
@@ -471,9 +821,17 @@ def sblock_attr(attrs: dict[str, Any]) -> None:
 
 
 def alloc_buffer(
-    shape: list[PrimExpr] | tuple[PrimExpr] | PrimExpr | Integral,
+    shape: list[Expr] | tuple[Expr] | Expr | Integral,
     dtype: str = "float32",
+    data: Var | None = None,
+    strides: list[Expr] | None = None,
+    elem_offset: Expr | None = None,
+    byte_offset: Expr | None = None,
     scope: str = "global",
+    align: int = -1,
+    offset_factor: int = 0,
+    layout: str | Layout | None = "default",
+    allocated_addr: int | tuple[int, ...] | None = None,
     annotations: dict[str, Any] | None = None,
 ) -> Buffer:
     """Statement-level buffer allocation (creates an AllocBuffer IR node).
@@ -487,12 +845,28 @@ def alloc_buffer(
 
     Parameters
     ----------
-    shape : Union[List[PrimExpr], Tuple[PrimExpr], PrimExpr, Integral]
+    shape : Union[List[Expr], Tuple[Expr], Expr, Integral]
         The shape of the buffer to allocate.
     dtype : str
         The data type of the buffer elements.
     scope : str
         The storage scope of the buffer (e.g., "global", "shared").
+    data : Optional[Var]
+        Optional explicit data pointer.
+    strides : Optional[List[Expr]]
+        Optional strides.
+    elem_offset : Optional[Expr]
+        Optional element offset.
+    byte_offset : Optional[Expr]
+        Optional byte offset.
+    align : int
+        Alignment requirement in bytes.
+    offset_factor : int
+        Offset factor.
+    layout : Optional[Union[str, Layout]]
+        Optional layout.
+    allocated_addr : Optional[Union[int, Tuple[int, ...]]]
+        Optional pre-allocated address metadata.
     annotations : Optional[Dict[str, Any]]
         Optional annotations for the allocation.
 
@@ -501,42 +875,89 @@ def alloc_buffer(
     res : Buffer
         The allocated buffer.
     """
-    shape = (shape,) if isinstance(shape, PrimExpr | Integral) else shape
-    return _ffi_api.AllocBuffer(  # type: ignore[attr-defined] # pylint: disable=no-member
-        shape,
+    shape = (shape,) if is_prim_expr(shape) or isinstance(shape, Integral) else shape
+    buf = buffer(
+        shape=shape,
+        dtype=dtype,
+        data=data,
+        strides=strides,
+        elem_offset=elem_offset,
+        byte_offset=byte_offset,
+        scope=scope,
+        align=align,
+        offset_factor=offset_factor,
+        layout=layout,
+        allocated_addr=allocated_addr,
+        buffer_name="",
+    )
+    _record_meta_resource(buf, skip_frames=2)
+
+    # AllocBuffer.annotations holds typed IR values. The C++ side stores
+    # alignment / shape-like ints as ``IntImm(int32, ...)``; if the user
+    # (or a parsed-source round-trip) passes a bare Python int, normalize
+    # it so structural equality is preserved against the LowerOpaqueBlock
+    # output. Booleans must stay as IntImm("bool", ...).
+    def _normalize_ann_value(v):
+        if isinstance(v, bool):
+            return tir.IntImm("bool", int(v))
+        if isinstance(v, int):
+            return tir.IntImm("int32", v)
+        if isinstance(v, float):
+            return tir.FloatImm("float32", v)
+        return v
+
+    norm_annotations = {k: _normalize_ann_value(v) for k, v in (annotations or {}).items()}
+    _ffi_api.AddToParent(tir.AllocBuffer(buf, norm_annotations))  # type: ignore[attr-defined] # pylint: disable=no-member
+    return buf
+
+
+def wg_reg_tile(elem_per_thread: int, dtype: str = "float32") -> Buffer:
+    """Warpgroup-wide ``(128, elem_per_thread)`` register tile in local scope.
+
+    Sugar for the recurring pattern::
+
+        T.alloc_buffer(
+            (128, elem_per_thread), dtype,
+            layout=wg_local_layout(elem_per_thread),
+            scope="local",
+        )
+
+    Used to stage a tcgen05 load: each of the 128 threads in a warpgroup
+    owns one row of ``elem_per_thread`` contiguous elements.
+    """
+    return alloc_buffer(
+        (128, elem_per_thread),
         dtype,
-        scope,
-        annotations,
+        layout=wg_local_layout(elem_per_thread),
+        scope="local",
     )
 
 
 def sblock_alloc_buffer(
-    shape: list[PrimExpr] | tuple[PrimExpr] | PrimExpr | Integral,
+    shape: list[Expr] | tuple[Expr] | Expr | Integral,
     dtype: str = "float32",
     data: Var = None,
-    strides: list[PrimExpr] | None = None,
-    elem_offset: PrimExpr = None,
+    strides: list[Expr] | None = None,
+    elem_offset: Expr = None,
     scope: str = "global",
     align: int = -1,
     offset_factor: int = 0,
-    buffer_type: str = "default",
-    axis_separators: list[int] | None = None,
+    layout: str | Layout | None = "default",
+    allocated_addr: int | tuple[int, ...] | None = None,
 ) -> Buffer:
     """SBlock-level buffer allocation function.
 
-    Adds a buffer to the alloc_buffers list of the nearest SBlock or root PrimFunc.
-
     Parameters
     ----------
-    shape : Union[List[PrimExpr], Tuple[PrimExpr], PrimExpr, Integral]
+    shape : Union[List[Expr], Tuple[Expr], Expr, Integral]
         The type of the buffer prior to flattening.
     dtype : str
         The data type in the content of the buffer.
     data : Var
         The pointer to the head of the data.
-    strides : List[PrimExpr]
+    strides : List[Expr]
         The strides of each dimension.
-    elem_offset : PrimExpr
+    elem_offset : Expr
         The offset in terms of number of dtype elements (including lanes).
     scope : str
         The optional storage scope of buffer data pointer.
@@ -544,22 +965,30 @@ def sblock_alloc_buffer(
         The alignment requirement of data pointer in bytes.
     offset_factor : int
         The factor of elem_offset field.
-    buffer_type : str
-        The buffer type.
-    axis_separators : List[int]
-        The separators between input axes when generating flattened output axes.
+    layout: Optional[Union[str, Layout]]
+        The layout of the buffer.
+
+    allocated_addr: Optional[Union[int, Tuple[int]]]
+        The address of the allocated buffer. Might be multi-dimensional.
+        There can be pooled storage scopes on some devices. For example,
+        the Trainium device has a pooled storage scope for the SRAN buffers. ("trn.sbuf")
+        CUDA has a pooled storage scope for the shared memory ("shared.dyn")
 
     Returns
     -------
     res : Buffer
         The allocated buffer.
     """
-    shape = (shape,) if isinstance(shape, PrimExpr | Integral) else shape
+    shape = (shape,) if is_prim_expr(shape) or isinstance(shape, Integral) else shape
     if strides is not None:
         strides = [Var(s, "int32") if isinstance(s, str) else s for s in strides]
     else:
         strides = []
-    return _ffi_api.SBlockAllocBuffer(  # type: ignore[attr-defined] # pylint: disable=no-member
+    if allocated_addr is None:
+        allocated_addr = []
+    if not isinstance(allocated_addr, list | tuple):
+        allocated_addr = [allocated_addr]
+    alloc_frame = _ffi_api.SBlockAllocBuffer(  # type: ignore[attr-defined] # pylint: disable=no-member
         shape,
         dtype,
         data,
@@ -568,17 +997,24 @@ def sblock_alloc_buffer(
         scope,
         align,
         offset_factor,
-        buffer_type,
-        axis_separators,
+        _get_layout(layout, shape, scope),
+        allocated_addr,
     )
+    if isinstance(alloc_frame, frame.AllocBufferFrame):
+        alloc_frame.add_callback(partial(alloc_frame.__exit__, None, None, None))
+        buf = alloc_frame.__enter__()
+    else:
+        buf = alloc_frame
+    _record_meta_resource(buf, skip_frames=2)
+    return buf
 
 
-def _as_range(dom: ir.Range | list[PrimExpr]) -> ir.Range:
+def _as_range(dom: ir.Range | list[Expr]) -> ir.Range:
     """The range constructor.
 
     Parameters
     ----------
-    dom : Union[Range, List[PrimExpr]]
+    dom : Union[Range, List[Expr]]
         The domain.
 
     Returns
@@ -592,11 +1028,11 @@ def _as_range(dom: ir.Range | list[PrimExpr]) -> ir.Range:
         from tvm.arith import Analyzer  # pylint: disable=import-outside-toplevel
 
         extent = Analyzer().simplify(dom[1] - dom[0])
-        if isinstance(extent, tirx.IntImm):
+        if isinstance(extent, tir.IntImm):
             return ir.Range.from_min_extent(dom[0], extent)
         return ir.Range(dom[0], dom[1])
-    if hasattr(dom, "dtype"):
-        return ir.Range(IntImm(dom.dtype, 0), dom)
+    if is_prim_expr(dom):
+        return ir.Range(IntImm(dom.ty, 0), dom)
     return ir.Range(0, dom)
 
 
@@ -605,18 +1041,18 @@ class axis:  # pylint: disable=invalid-name
 
     @staticmethod
     def spatial(
-        dom: ir.Range | list[PrimExpr] | tuple[PrimExpr],
-        binding: PrimExpr,
+        dom: ir.Range | list[Expr] | tuple[Expr],
+        binding: Expr,
         dtype: str = "int32",
     ) -> Var:
         """The spatial block axis defining function.
 
         Parameters
         ----------
-        dom : Union[Range, List[PrimExpr], Tuple[PrimExpr]]
+        dom : Union[Range, List[Expr], Tuple[Expr]]
             The domain of the iteration variable.
 
-        binding : PrimExpr
+        binding : Expr
             The binding value of the iteration variable.
 
         dtype : str
@@ -633,18 +1069,18 @@ class axis:  # pylint: disable=invalid-name
 
     @staticmethod
     def reduce(
-        dom: ir.Range | list[PrimExpr] | tuple[PrimExpr],
-        binding: PrimExpr,
+        dom: ir.Range | list[Expr] | tuple[Expr],
+        binding: Expr,
         dtype: str = "int32",
     ) -> Var:
         """The reduced block axis defining function.
 
         Parameters
         ----------
-        dom : Union[Range, List[PrimExpr], Tuple[PrimExpr]]
+        dom : Union[Range, List[Expr], Tuple[Expr]]
             The domain of the iteration variable.
 
-        binding : PrimExpr
+        binding : Expr
             The binding value of the iteration variable.
 
         dtype : str
@@ -661,18 +1097,18 @@ class axis:  # pylint: disable=invalid-name
 
     @staticmethod
     def scan(
-        dom: ir.Range | list[PrimExpr] | tuple[PrimExpr],
-        binding: PrimExpr,
+        dom: ir.Range | list[Expr] | tuple[Expr],
+        binding: Expr,
         dtype: str = "int32",
     ) -> Var:
         """The scanning block axis defining function.
 
         Parameters
         ----------
-        dom : Union[Range, List[PrimExpr], Tuple[PrimExpr]]
+        dom : Union[Range, List[Expr], Tuple[Expr]]
             The domain of the iteration variable.
 
-        binding : PrimExpr
+        binding : Expr
             The binding value of the iteration variable.
 
         dtype : str
@@ -689,18 +1125,18 @@ class axis:  # pylint: disable=invalid-name
 
     @staticmethod
     def opaque(
-        dom: ir.Range | list[PrimExpr] | tuple[PrimExpr],
-        binding: PrimExpr,
+        dom: ir.Range | list[Expr] | tuple[Expr],
+        binding: Expr,
         dtype: str = "int32",
     ) -> Var:
         """The opaque block axis defining function.
 
         Parameters
         ----------
-        dom : Union[Range, List[PrimExpr], Tuple[PrimExpr]]
+        dom : Union[Range, List[Expr], Tuple[Expr]]
             The domain of the iteration variable.
 
-        binding : PrimExpr
+        binding : Expr
             The binding value of the iteration variable.
 
         dtype : str
@@ -716,7 +1152,7 @@ class axis:  # pylint: disable=invalid-name
         )
 
     @staticmethod
-    def remap(kinds: str, bindings: list[PrimExpr], dtype: str = "int32") -> list[Var] | Var:
+    def remap(kinds: str, bindings: list[Expr], dtype: str = "int32") -> list[Var] | Var:
         """The block axis remapping function.
 
         Parameters
@@ -724,7 +1160,7 @@ class axis:  # pylint: disable=invalid-name
         kinds : str
             The types of the iteration variables.
 
-        bindings : List[PrimExpr]
+        bindings : List[Expr]
             The binding values of the iteration variables.
 
         dtype : str
@@ -745,64 +1181,97 @@ class axis:  # pylint: disable=invalid-name
 
 
 def serial(
-    start: PrimExpr,
-    stop: PrimExpr = None,
+    start: Expr,
+    stop: Expr = None,
     *,
     annotations: dict[str, Any] | None = None,
-    step: PrimExpr | None = None,
+    step: Expr | None = None,
+    unroll: bool | int | None = None,
+    dtype: str | None = None,
 ) -> frame.ForFrame:
     """The serial For statement.
 
     Parameters
     ----------
-    start : PrimExpr
+    start : Expr
         The minimum value of iteration.
 
-    stop : PrimExpr
+    stop : Expr
         The maximum value of iteration.
 
     annotations : Dict[str, Any]
         The optional annotations of the For statement.
 
-    step : PrimExpr
+    step : Expr
         The optional step value of iteration.
+
+    unroll : bool or int, optional
+        If True, adds ``{"pragma_unroll": True}`` annotation, which asks CUDA codegen
+        to emit ``#pragma unroll`` while preserving the loop as a C++ ``for``.
+        If False, adds ``{"disable_unroll": True}`` annotation.
+        If a positive integer, emits ``#pragma unroll N``. Boolean values are
+        handled separately from integers, so ``False`` keeps disabling unrolling.
+
+    dtype : str, optional
+        The dtype of the loop variable, either ``"int32"`` or ``"uint32"``. When
+        omitted it is inferred from the bounds. Bounds that do not already have this
+        dtype are converted (literals are retyped, other expressions get a Cast).
+        Note ``T.thread_binding`` does not support this; its loop var is always int32.
 
     Returns
     -------
     res : frame.ForFrame
         The ForFrame.
     """
+    if unroll is not None:
+        annotations = dict(annotations) if annotations else {}
+        if isinstance(unroll, bool):
+            if unroll:
+                annotations["pragma_unroll"] = True
+            else:
+                annotations["disable_unroll"] = True
+        elif isinstance(unroll, int):
+            if unroll < 1:
+                raise ValueError("unroll must be a positive integer")
+            annotations["pragma_unroll"] = unroll
+        else:
+            raise TypeError("unroll must be a bool, a positive integer, or None")
     if stop is None:
         stop = start
-        if hasattr(start, "dtype"):
-            start = IntImm(start.dtype, 0)
+        if is_prim_expr(start):
+            start = IntImm(start.ty, 0)
         else:
             start = 0
-    return _ffi_api.Serial(start, stop, annotations, step)  # type: ignore[attr-defined] # pylint: disable=no-member
+    return _ffi_api.Serial(start, stop, annotations, step, dtype)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
 def parallel(
-    start: PrimExpr,
-    stop: PrimExpr = None,
+    start: Expr,
+    stop: Expr = None,
     *,
     annotations: dict[str, Any] | None = None,
-    step: PrimExpr | None = None,
+    step: Expr | None = None,
+    dtype: str | None = None,
 ) -> frame.ForFrame:
     """The parallel For statement.
 
     Parameters
     ----------
-    start : PrimExpr
+    start : Expr
         The minimum value of iteration.
 
-    stop : PrimExpr
+    stop : Expr
         The maximum value of iteration.
 
     annotations : Dict[str, Any]
         The optional annotations of the For statement.
 
-    step : PrimExpr
+    step : Expr
         The optional step value of iteration.
+
+    dtype : str, optional
+        The dtype of the loop variable, either ``"int32"`` or ``"uint32"``. When
+        omitted it is inferred from the bounds.
 
     Returns
     -------
@@ -811,35 +1280,40 @@ def parallel(
     """
     if stop is None:
         stop = start
-        if hasattr(start, "dtype"):
-            start = IntImm(start.dtype, 0)
+        if is_prim_expr(start):
+            start = IntImm(start.ty, 0)
         else:
             start = 0
-    return _ffi_api.Parallel(start, stop, annotations, step)  # type: ignore[attr-defined] # pylint: disable=no-member
+    return _ffi_api.Parallel(start, stop, annotations, step, dtype)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
 def vectorized(
-    start: PrimExpr,
-    stop: PrimExpr = None,
+    start: Expr,
+    stop: Expr = None,
     *,
     annotations: dict[str, Any] | None = None,
-    step: PrimExpr | None = None,
+    step: Expr | None = None,
+    dtype: str | None = None,
 ) -> frame.ForFrame:
     """The vectorized For statement.
 
     Parameters
     ----------
-    start : PrimExpr
+    start : Expr
         The minimum value of iteration.
 
-    stop : PrimExpr
+    stop : Expr
         The maximum value of iteration.
 
     annotations : Dict[str, Any]
         The optional annotations of the For statement.
 
-    step : PrimExpr
+    step : Expr
         The optional step value of iteration.
+
+    dtype : str, optional
+        The dtype of the loop variable, either ``"int32"`` or ``"uint32"``. When
+        omitted it is inferred from the bounds.
 
     Returns
     -------
@@ -848,35 +1322,40 @@ def vectorized(
     """
     if stop is None:
         stop = start
-        if hasattr(start, "dtype"):
-            start = IntImm(start.dtype, 0)
+        if is_prim_expr(start):
+            start = IntImm(start.ty, 0)
         else:
             start = 0
-    return _ffi_api.Vectorized(start, stop, annotations, step)  # type: ignore[attr-defined] # pylint: disable=no-member
+    return _ffi_api.Vectorized(start, stop, annotations, step, dtype)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
 def unroll(
-    start: PrimExpr,
-    stop: PrimExpr = None,
+    start: Expr,
+    stop: Expr = None,
     *,
     annotations: dict[str, Any] | None = None,
-    step: PrimExpr | None = None,
+    step: Expr | None = None,
+    dtype: str | None = None,
 ) -> frame.ForFrame:
     """The unrolled For statement.
 
     Parameters
     ----------
-    start : PrimExpr
+    start : Expr
         The minimum value of iteration.
 
-    stop : PrimExpr
+    stop : Expr
         The maximum value of iteration.
 
     annotations : Dict[str, Any]
         The optional annotations of the For statement.
 
-    step : PrimExpr
+    step : Expr
         The optional step value of iteration.
+
+    dtype : str, optional
+        The dtype of the loop variable, either ``"int32"`` or ``"uint32"``. When
+        omitted it is inferred from the bounds.
 
     Returns
     -------
@@ -885,16 +1364,16 @@ def unroll(
     """
     if stop is None:
         stop = start
-        if hasattr(start, "dtype"):
-            start = IntImm(start.dtype, 0)
+        if is_prim_expr(start):
+            start = IntImm(start.ty, 0)
         else:
             start = 0
-    return _ffi_api.Unroll(start, stop, annotations, step)  # type: ignore[attr-defined] # pylint: disable=no-member
+    return _ffi_api.Unroll(start, stop, annotations, step, dtype)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
 def thread_binding(
-    start: PrimExpr,
-    stop: PrimExpr = None,
+    start: Expr,
+    stop: Expr = None,
     thread: str | None = None,
     *,
     annotations: dict[str, Any] | None = None,
@@ -903,10 +1382,10 @@ def thread_binding(
 
     Parameters
     ----------
-    start : PrimExpr
+    start : Expr
         The minimum value of iteration.
 
-    stop : PrimExpr
+    stop : Expr
         The maximum value of iteration.
 
     thread : str
@@ -925,14 +1404,14 @@ def thread_binding(
             raise ValueError("Thread cannot be None for thread_binding")
         thread = stop
         stop = start
-        if hasattr(start, "dtype"):
-            start = IntImm(start.dtype, 0)
+        if is_prim_expr(start):
+            start = IntImm(start.ty, 0)
         else:
             start = 0
     elif stop is None:
         stop = start
-        if hasattr(start, "dtype"):
-            start = IntImm(start.dtype, 0)
+        if is_prim_expr(start):
+            start = IntImm(start.ty, 0)
         else:
             start = 0
     return _ffi_api.ThreadBinding(  # type: ignore[attr-defined] # pylint: disable=no-member
@@ -940,29 +1419,50 @@ def thread_binding(
     )
 
 
-def grid(*extents: PrimExpr) -> frame.ForFrame:
+def grid(*extents: tuple[Expr | tuple[Expr, Expr]], dtype: str | None = None) -> frame.ForFrame:
     """The grid For statement.
 
     Parameters
     ----------
-    extents : PrimExpr
-        The extents of the iteration.
+    extents : Tuple[Union[Expr, Tuple[Expr, Expr]]]
+        If a single Expr is provided, it is used as the extent of the iteration.
+        If a tuple of two Expr is provided, the first is the start of the iteration,
+        and the second is the extent of the iteration.
+
+    dtype : str, optional
+        The dtype of every loop variable, either ``"int32"`` or ``"uint32"``. When
+        omitted each loop variable takes the dtype of its own extent.
 
     Returns
     -------
     res : frame.ForFrame
         The ForFrame.
     """
-    return _ffi_api.Grid(extents)  # type: ignore[attr-defined] # pylint: disable=no-member
+    # Convert integer extents to IntImm
+    # TODO(@bohan): fix this after FFI refactor
+    imm_dtype = dtype if dtype is not None else "int32"
+    processed_extents = []
+    for extent in extents:
+        if isinstance(extent, tuple):
+            start, extent = extent
+            start = IntImm(imm_dtype, start) if isinstance(start, int) else start
+            extent = IntImm(imm_dtype, extent) if isinstance(extent, int) else extent
+            processed_extents.append((start, extent))
+        else:
+            processed_extents.append(
+                IntImm(imm_dtype, extent) if isinstance(extent, int) else extent
+            )
+    extents = tuple(processed_extents)
+    return _ffi_api.Grid(extents, dtype)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
-def Assert(condition: PrimExpr, message, error_kind: str = "RuntimeError") -> frame.AssertFrame:  # pylint: disable=invalid-name
+def Assert(condition: Expr, message, error_kind: str = "RuntimeError") -> frame.AssertFrame:  # pylint: disable=invalid-name
     """Create an assertion statement.
 
     Parameters
     ----------
-    condition : PrimExpr
-        The PrimExpr to test.
+    condition : Expr
+        The Expr to test.
 
     message : str or list[str]
         The error message when the assertion fails. Can be a single string
@@ -984,8 +1484,8 @@ def Assert(condition: PrimExpr, message, error_kind: str = "RuntimeError") -> fr
     return _ffi_api.Assert(condition, error_kind, message)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
-def bind(
-    value: PrimExpr,
+def Bind(  # pylint: disable=invalid-name
+    value: Expr,
     type_annotation: Type | None = None,  # pylint: disable=redefined-outer-name
     *,
     var: Var | None = None,  # pylint: disable=redefined-outer-name
@@ -996,7 +1496,7 @@ def bind(
 
     Parameters
     ----------
-    value : PrimExpr
+    value : Expr
         The value to be bound.
     type_annotation : Optional[Type] = None
         The type annotation of the binding. Usually it is used for fine-grained var typing,
@@ -1010,91 +1510,218 @@ def bind(
         The bound variable.
     """
     if type_annotation is not None:
-        if callable(type_annotation):
+        # Canonical Vars are callable when they denote functions.  Here a Var is
+        # already a resolved type annotation, rather than a deferred annotation factory.
+        if callable(type_annotation) and not isinstance(type_annotation, Expr):
             type_annotation = type_annotation()
-        if isinstance(type_annotation, Var):
-            type_annotation = type_annotation.type_annotation
+        if isinstance(type_annotation, ir.Var):
+            type_annotation = type_annotation.ty
     return _ffi_api.Bind(value, type_annotation, var)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
 def Let(  # pylint: disable=invalid-name
-    expr: PrimExpr,
-    where: dict[Var, PrimExpr],  # pylint: disable=redefined-outer-name
-) -> PrimExpr:
+    expr: Expr,
+    where: dict[Var, Expr],  # pylint: disable=redefined-outer-name
+) -> Expr:
     """Create a Let expression binding"""
     assert len(where) == 1, "T.Let only allows `where` to have exactly one element"
     var, value = next(iter(where.items()))  # pylint: disable=redefined-outer-name
-    return tirx.Let(var, value, expr)
+    return tir.Let(var, value, expr)
 
 
-def let(
-    v: Var,
-    value: PrimExpr,
-    body: PrimExpr = None,
-) -> Var:
-    """Create a new let binding.
+bind = Bind
+
+
+class LetAnnotation:
+    """Marker for explicit LetStmt. Created by T.let or T.let[type].
+    Usage in TVMScript:
+        x: T.let[T.int32] = expr   # LetStmt with explicit type
+        x: T.let = expr             # LetStmt with auto-typed RHS
+    """
+
+    def __init__(self, type_spec=None):
+        self.type_spec = type_spec
+
+    def __class_getitem__(cls, item):
+        return LetAnnotation(item)
+
+    def __getitem__(self, item):
+        return LetAnnotation(item)
+
+    def as_var(self, rhs_dtype=None):
+        """Resolve to a tir.Var."""
+        if self.type_spec is not None:
+            if isinstance(self.type_spec, ir.Var):
+                return self.type_spec  # Already a Var (e.g. T.handle(...))
+            elif callable(self.type_spec):
+                return self.type_spec()  # e.g. T.int32() -> Var
+            elif isinstance(self.type_spec, Type):
+                return Var("", self.type_spec)
+            else:
+                raise TypeError(f"Invalid type for T.let: {self.type_spec}")
+        elif rhs_dtype is not None:
+            rhs_ty = rhs_dtype if isinstance(rhs_dtype, Type) else ir.PrimType(rhs_dtype)
+            return Var("", rhs_ty)
+        else:
+            raise TypeError("T.let requires either a type or an RHS value")
+
+
+let = LetAnnotation()  # Singleton for T.let (no subscript)
+
+
+class LocalVectorAnnotation:
+    """Marker for local vector/tensor allocation via type annotation subscript.
+
+    Created when a DtypeConstructor is subscripted, e.g. ``T.float32[N]`` or
+    ``T.float32[M, N]``.  The parser's ``visit_ann_assign`` recognises this
+    object and lowers it to ``T.alloc_local(shape=..., dtype=...)``.
+    """
+
+    __slots__ = ("dtype", "shape")
+
+    def __init__(self, dtype: str, shape: tuple):
+        self.dtype = dtype
+        self.shape = shape
+
+
+class DtypeConstructor:
+    """Callable + subscriptable dtype object.
+
+    Replaces the plain functions previously returned by ``func_gen``.
+
+    * ``T.float32()``        — same FFI call as before (returns ``Var``).
+    * ``T.float32[N]``       — returns ``LocalVectorAnnotation("float32", (N,))``.
+    * ``T.float32[M, N]``    — returns ``LocalVectorAnnotation("float32", (M, N))``.
+    * ``x: T.float32``       — parser calls this object, gets a ``Var``.
+    """
+
+    def __init__(self, ffi_name: str, dtype_str: str):
+        self._ffi_name = ffi_name
+        self._dtype_str = dtype_str
+
+    def __call__(
+        self,
+        expr: "None | Expr | Literal['inf', '-inf', 'nan'] | int | float" = None,
+    ) -> "Expr":
+        if isinstance(expr, str):
+            expr = float(expr)
+        return getattr(_ffi_api, self._ffi_name)(expr)
+
+    def __getitem__(self, shape):
+        if isinstance(shape, tuple):
+            return LocalVectorAnnotation(self._dtype_str, shape)
+        return LocalVectorAnnotation(self._dtype_str, (shape,))
+
+    def __repr__(self):
+        return f"DtypeConstructor({self._dtype_str!r})"
+
+
+def allocate(
+    extents: list[Expr],
+    dtype: str,
+    scope: str = "global",
+    condition: Expr = None,
+    annotations=None,
+) -> frame.AllocateFrame:
+    """Allocate node.
 
     Parameters
     ----------
-    v : Var
-        The variable to bind.
+    extents : List[Expr]
+        The extents of the allocate.
 
-    value : PrimExpr
-        The value to be bound.
+    dtype : str
+        The data type of the buffer.
 
-    body : PrimExpr
-        The body expression, None will be used if it was not specified.
+    scope : str
+        The storage scope.
+
+    condition : Expr
+        The condition.
+
+    annotations: Optional[Mapping[str, Object]]
+        Additional annotation hints.
+    """
+    if isinstance(condition, bool):
+        condition = IntImm("bool", condition)
+    return _ffi_api.Allocate(  # type: ignore[attr-defined] # pylint: disable=no-member
+        extents, dtype, scope, condition, annotations
+    )
+
+
+def attr(
+    node_or_dict: Any, attr_key: str | None = None, value: Expr | str | None = None
+) -> Union[frame.AttrFrame, "utils._FrameScope"]:
+    """Create an attribute node, or multiple attribute nodes from a dict.
+
+    Usage 1 — single attr::
+
+        with T.attr(node, key, value):
+            ...
+
+    Usage 2 — dict sugar (node defaults to ``0``)::
+
+        with T.attr({"key1": value1, "key2": value2}):
+            ...
+
+    Parameters
+    ----------
+    node_or_dict : Any
+        If a dict, each key-value pair becomes an AttrStmt with
+        ``node=0``.  Otherwise the node to annotate.
+
+    attr_key : str, optional
+        Attribute type key (required when ``node_or_dict`` is not a dict).
+
+    value : Union[Expr, str], optional
+        The attribute value (required when ``node_or_dict`` is not a dict).
 
     Returns
     -------
-    res : Var
-        The bound variable.
+    res : Union[frame.AttrFrame, _FrameScope]
+        A single AttrFrame, or a _FrameScope wrapping multiple AttrFrames.
     """
-
-    @deprecated("T.let", "T.Let")
-    def let_expr(v: Var, value: PrimExpr, body: PrimExpr) -> PrimExpr:
-        return tirx.Let(v, value, body)
-
-    @deprecated("T.let", "T.bind")
-    def let_stmt(v: Var, value: PrimExpr) -> Var:
-        return bind(value, var=v)
-
-    if body is None:
-        return let_stmt(v, value)
+    if isinstance(node_or_dict, dict):
+        frames = []
+        for k, v in node_or_dict.items():
+            if isinstance(v, bool):
+                v = IntImm("bool", v)
+            frames.append(_ffi_api.Attr(0, k, convert(v)))  # type: ignore[attr-defined]
+        if len(frames) == 1:
+            return frames[0]
+        return utils._FrameScope(frames)
     else:
-        return let_expr(v, value, body)
+        if attr_key is None or value is None:
+            raise ValueError("T.attr(node, attr_key, value) requires all three arguments")
+        node_or_dict = convert(node_or_dict)
+        value = convert(value)
+        return _ffi_api.Attr(node_or_dict, attr_key, value)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
-def attr(node: Any, attr_key: str, value: PrimExpr | str) -> frame.AttrFrame:
-    """Create an attribute node.
+def hint(message: str = "", **attrs) -> frame.HintFrame:
+    """Universal directive primitive for the sketch language.
 
     Parameters
     ----------
-    node : Any
-        The node to annotate the attribute.
-
-    attr_key : str
-        Attribute type key.
-
-    value : Union[PrimExpr, str]
-        The value of the attribute.
+    message : str
+        Free-form directive string that the agent interprets.
+    **attrs
+        Optional structured key-value attributes for known patterns.
 
     Returns
     -------
-    res : frame.AttrFrame
-        The result AttrFrame.
+    res : frame.HintFrame
+        Usable as context manager (with T.hint("msg"):) or bare statement (T.hint("msg")).
     """
-    node = convert(node)
-    value = convert(value)
-    return _ffi_api.Attr(node, attr_key, value)  # type: ignore[attr-defined] # pylint: disable=no-member
+    return _ffi_api.Hint(message, attrs or {})  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
-def While(condition: PrimExpr) -> frame.WhileFrame:  # pylint: disable=invalid-name
+def While(condition: Expr) -> frame.WhileFrame:  # pylint: disable=invalid-name
     """Create a while node.
 
     Parameters
     ----------
-    condition : PrimExpr
+    condition : Expr
         The termination condition of the loop.
 
     Returns
@@ -1107,12 +1734,27 @@ def While(condition: PrimExpr) -> frame.WhileFrame:  # pylint: disable=invalid-n
     return _ffi_api.While(condition)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
-def If(condition: PrimExpr) -> frame.IfFrame:  # pylint: disable=invalid-name
+def Return(value: Expr) -> None:  # pylint: disable=invalid-name
+    """Create a return node."""
+    return _ffi_api.Return(value)  # type: ignore[attr-defined] # pylint: disable=no-member
+
+
+def Break() -> None:  # pylint: disable=invalid-name
+    """Create a break node."""
+    return _ffi_api.Break()  # type: ignore[attr-defined] # pylint: disable=no-member
+
+
+def Continue() -> None:  # pylint: disable=invalid-name
+    """Create a continue node."""
+    return _ffi_api.Continue()  # type: ignore[attr-defined] # pylint: disable=no-member
+
+
+def If(condition: Expr) -> frame.IfFrame:  # pylint: disable=invalid-name
     """Create an if node.
 
     Parameters
     ----------
-    condition : PrimExpr
+    condition : Expr
         The condition of if statement, executes the true branch if the condition is true,
         otherwise jump into the false branch.
 
@@ -1154,22 +1796,21 @@ def decl_buffer(
     data=None,
     strides=None,
     elem_offset=None,
+    byte_offset=None,
     scope="global",
     align=0,
     offset_factor=0,
-    buffer_type="",
-    axis_separators=None,
+    layout="default",
+    allocated_addr=None,
 ) -> Buffer:
     """Create a buffer declaration node.
 
     When ``data`` is provided, creates a DeclBuffer (alias to existing data).
     When ``data`` is None, creates an AllocBuffer (new allocation).
 
-    Emits the statement and returns the Buffer directly.
-
     Parameters
     ----------
-    shape : Union[List[PrimExpr], Tuple[PrimExpr], PrimExpr, Integral]
+    shape : Union[List[Expr], Tuple[Expr], Expr, Integral]
         The type of the buffer prior to flattening.
 
     dtype : str
@@ -1178,11 +1819,14 @@ def decl_buffer(
     data : Var
         The pointer to the head of the data.
 
-    strides : List[PrimExpr]
+    strides : List[Expr]
         The strides of each dimension.
 
-    elem_offset : PrimExpr
+    elem_offset : Expr
         The offset in terms of number of dtype elements (including lanes).
+
+    byte_offset : Expr
+        The offset in terms of number of bytes.
 
     scope : str
         The optional storage scope of buffer data pointer.
@@ -1193,40 +1837,451 @@ def decl_buffer(
     offset_factor : int
         The factor of elem_offset field.
 
-    buffer_type : str
-        The buffer type.
-
-    axis_separators : List[int]
-        The separators between input axes when generating flattened output axes.
+    layout : Layout
+        The layout of the buffer.
 
     Returns
     -------
     res : Buffer
         The declared buffer.
     """
-    shape = (shape,) if isinstance(shape, PrimExpr | Integral) else shape
+    shape = (shape,) if is_prim_expr(shape) or isinstance(shape, Integral) else shape
+    shape = tuple(shape)
     if strides is not None:
         strides = [Var(s, "int32") if isinstance(s, str) else s for s in strides]
     else:
         strides = []
-    return _ffi_api.DeclBuffer(  # type: ignore[attr-defined] # pylint: disable=no-member
+    dtype = _normalize_prim_type(dtype)
+    decl_frame = _ffi_api.DeclBuffer(  # type: ignore[attr-defined] # pylint: disable=no-member
         shape,
         dtype,
         "",
         data,
         strides,
-        elem_offset,
+        _get_elem_offset(elem_offset, byte_offset, dtype),
         scope,
         align,
         offset_factor,
-        buffer_type,
-        axis_separators,
+        _get_layout(layout, shape, scope),
+        allocated_addr,
     )
+    if isinstance(decl_frame, frame.DeclBufferFrame):
+        decl_frame.add_callback(partial(decl_frame.__exit__, None, None, None))
+        buf = decl_frame.__enter__()
+    else:
+        buf = decl_frame
+    _record_meta_resource(buf, skip_frames=2)
+    return buf
+
+
+alloc_shared = functools.partial(alloc_buffer, scope="shared")
+alloc_local = functools.partial(alloc_buffer, scope="local")
+smem = alloc_shared
+tmem = functools.partial(alloc_buffer, scope="tmem")
+
+
+def alloc_tcgen05_ldst_frag(instr_shape, tensor_shape, dtype):
+    """Allocate a register fragment for ``tcgen05.{ld,st}`` atoms.
+
+    Sizes the per-thread storage, allocates ``local`` scope memory, and returns
+    a 2-D view of shape ``tensor_shape`` with a matching ``tcgen05_atom_layout``.
+    Pass the result to ``Tx.wg.copy_async`` (with a matching TMEM
+    buffer) to trigger the corresponding dispatch path.
+
+    Parameters
+    ----------
+    instr_shape : str
+        ``"32x32b"`` (M=128 fragment, 128 row warpgroup tile, layout
+        ``(128, K):(1@tid_in_wg, 1)``); or ``"16x64b"`` / ``"16x128b"`` /
+        ``"16x256b"`` (M=64 fragments, 64 row warpgroup tile with the
+        per-shape per-lane register decomposition).
+    tensor_shape : tuple[int, int]
+        Logical fragment shape ``(frag_rows, K)`` in element units. ``frag_rows``
+        is ``128`` for ``.32x32b`` and ``64`` for the ``.16x*b`` shapes. The
+        fp32 Layout B readback image also uses ``("32x32b", (64, N))``.
+    dtype : str
+        ``"float32"``, ``"float16"``, or ``"bfloat16"``.
+
+    Returns
+    -------
+    Buffer
+        2-D view of shape ``tensor_shape`` whose layout matches
+        ``tcgen05_atom_layout(instr_shape, tensor_shape, dtype)``.
+
+    Examples
+    --------
+    M=128 readback (existing dispatch):
+        ``frag = T.alloc_tcgen05_ldst_frag("32x32b", (128, 64), "float32")``
+        ``Tx.wg.copy_async(frag[:, :], tmem[:, 0:64])``
+
+    M=64 readback (.16x64b dispatch):
+        ``frag = T.alloc_tcgen05_ldst_frag("16x64b", (64, 64), "float32")``
+        ``Tx.wg.copy_async(frag[:, :], tmem[0:64, 0:64])``
+
+    Datapath B readback (cta_group=2, per-CTA M=64):
+        ``C = tmem_pool.alloc((64, 128), "float32", datapath="B")``
+        ``frag = T.alloc_tcgen05_ldst_frag("32x32b", (64, 128), "float32")``
+        ``Tx.wg.copy_async(frag[:, :], C[:, :])``
+    """
+    from tvm.tirx.layout import tcgen05_atom_layout  # local import to avoid cycle
+
+    rows, cols = tensor_shape
+    bits = DataType(dtype).bits
+    # Per-warpgroup total bits = 64 rows x K cols x bits. Divided across 128
+    # threads gives per-thread bits; convert to element count.
+    per_thread_bits = (rows * cols * bits) // 128
+    if per_thread_bits % bits != 0:
+        raise ValueError(
+            f"alloc_tcgen05_ldst_frag tensor_shape={tensor_shape} dtype={dtype!r} "
+            f"does not evenly divide across 128 threads"
+        )
+    per_thread_elems = per_thread_bits // bits
+
+    layout = tcgen05_atom_layout(instr_shape, tensor_shape, dtype)
+    flat = alloc_local((per_thread_elems,), dtype)
+    return flat.view(rows, cols, layout=layout)
+
+
+def alloc_cast_frag(src, dtype):
+    """Allocate a register frag holding ``src`` value-cast to ``dtype``.
+
+    Inherits ``src``'s logical shape and its ``(lane, register)`` layout — only
+    the element dtype changes — so ``Tx.cast(dst, src)`` is a per-thread
+    element-wise cast with no cross-lane movement. ``.permute(...)`` the result
+    to the axis order a downstream consumer (e.g. ``stmatrix`` via
+    ``Tx.copy(dispatch="ldstmatrix")``) expects.
+
+    Parameters
+    ----------
+    src : Buffer
+        Source register frag (e.g. from ``alloc_tcgen05_ldst_frag``).
+    dtype : str
+        Destination element dtype.
+
+    Returns
+    -------
+    Buffer
+        Fresh ``local`` frag, ``src.shape`` shaped, ``src.layout``, dtype-cast.
+    """
+    rows, cols = src.ty.shape
+    per_thread_elems = (rows * cols) // 128
+    flat = alloc_local((per_thread_elems,), dtype)
+    return flat.view(rows, cols, layout=src.ty.layout)
+
+
+if TYPE_CHECKING:
+    ScalarT = TypeVar("ScalarT")
+
+    # Keep type checking/linting simple by treating wrapper as identity.
+    def scalar_wrapper(x: ScalarT) -> ScalarT:
+        return x
+
+else:
+
+    class scalar_wrapper:
+        """Internal wrapper to allow IRBuilder auto-naming on scalar assignment."""
+
+        def __init__(self, scalar: TensorLoad):
+            assert isinstance(scalar, TensorLoad)
+            self.scalar = scalar
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.scalar, name)
+
+        def __add__(self, other):
+            return self.scalar + other
+
+        def __radd__(self, other):
+            return other + self.scalar
+
+        def __sub__(self, other):
+            return self.scalar - other
+
+        def __rsub__(self, other):
+            return other - self.scalar
+
+        def __mul__(self, other):
+            return self.scalar * other
+
+        def __rmul__(self, other):
+            return other * self.scalar
+
+        def __truediv__(self, other):
+            return self.scalar / other
+
+        def __rtruediv__(self, other):
+            return other / self.scalar
+
+        def __floordiv__(self, other):
+            return self.scalar // other
+
+        def __rfloordiv__(self, other):
+            return other // self.scalar
+
+        def __mod__(self, other):
+            return self.scalar % other
+
+        def __rmod__(self, other):
+            return other % self.scalar
+
+        def __lt__(self, other):
+            return self.scalar < other
+
+        def __le__(self, other):
+            return self.scalar <= other
+
+        def __gt__(self, other):
+            return self.scalar > other
+
+        def __ge__(self, other):
+            return self.scalar >= other
+
+        def __eq__(self, other):
+            return self.scalar == other
+
+        def __ne__(self, other):
+            return self.scalar != other
+
+        def __and__(self, other):
+            return self.scalar & other
+
+        def __rand__(self, other):
+            return other & self.scalar
+
+        def __or__(self, other):
+            return self.scalar | other
+
+        def __ror__(self, other):
+            return other | self.scalar
+
+        def __xor__(self, other):
+            return self.scalar ^ other
+
+        def __rxor__(self, other):
+            return other ^ self.scalar
+
+        def __neg__(self):
+            return -self.scalar
+
+        def __invert__(self):
+            return ~self.scalar
+
+
+def alloc_scalar(dtype: str = "float32", scope: str = "global") -> TensorLoad:
+    """Allocate a zero-dimensional buffer (scalar)."""
+    buf = alloc_buffer(shape=(1,), dtype=dtype, scope=scope, layout=TileLayout(S[1]))
+    assert is_buffer_var(buf)
+    scalar = buf[0]
+    if _current_meta_construction_scope() is not None:
+        return scalar
+    return scalar_wrapper(scalar)
+
+
+def decl_scalar(dtype, data, scope, elem_offset=None, byte_offset=None) -> TensorLoad:
+    """Declare a zero-dimensional buffer (scalar) from a pointer."""
+    buf = decl_buffer(
+        shape=(1,),
+        dtype=dtype,
+        data=data,
+        scope=scope,
+        elem_offset=_get_elem_offset(elem_offset, byte_offset, dtype),
+        strides=None,
+        align=-1,
+        offset_factor=0,
+        layout=TileLayout(S[1]),
+    )
+    assert is_buffer_var(buf)
+    scalar = buf[0]
+    if _current_meta_construction_scope() is not None:
+        return scalar
+    return scalar_wrapper(scalar)
+
+
+def shared_scalar(dtype: str = "float32") -> TensorLoad:
+    """Allocate a zero-dimensional buffer in shared memory."""
+    return alloc_scalar(dtype=dtype, scope="shared")
+
+
+def local_scalar(dtype: str = "float32") -> TensorLoad:
+    """Allocate a zero-dimensional buffer in local memory."""
+    return alloc_scalar(dtype=dtype, scope="local")
+
+
+def _is_meta_class_instance(value: Any) -> bool:
+    return getattr(type(value), "_is_meta_class", False)
+
+
+def _sanitize_meta_name_part(value: Any, fallback: str) -> str:
+    if isinstance(value, str) and value.isidentifier():
+        return value
+    if isinstance(value, str):
+        sanitized = "".join(c if c.isalnum() or c == "_" else "_" for c in value)
+        if sanitized and sanitized[0].isalpha():
+            return sanitized
+    return fallback
+
+
+def _meta_resource_for_value(value: Any) -> Any | None:
+    if isinstance(value, scalar_wrapper):
+        return value.scalar.source
+    if isinstance(value, TensorLoad):
+        return value.source
+    if is_buffer_var(value):
+        return value
+    return None
+
+
+def _resource_in(resource: Any, resources: list[Any]) -> bool:
+    return any(_same_meta_resource(resource, other) for other in resources)
+
+
+def _name_meta_value(
+    prefix: str,
+    value: Any,
+    visited: set[int] | None = None,
+    owned_resources: list[Any] | None = None,
+    named_resources: list[Any] | None = None,
+) -> None:
+    if visited is None:
+        visited = set()
+    if named_resources is None:
+        named_resources = []
+    obj_id = id(value)
+    if obj_id in visited:
+        return
+    visited.add(obj_id)
+
+    resource = _meta_resource_for_value(value)
+    if resource is not None:
+        if owned_resources is not None and not _resource_in(resource, owned_resources):
+            return
+        if _resource_in(resource, named_resources):
+            return
+        IRBuilder.name(prefix, resource)
+        named_resources.append(resource)
+        return
+    if isinstance(value, ir.Var | IterVar):
+        if owned_resources is not None:
+            return
+        IRBuilder.name(prefix, value)
+        return
+    if _is_meta_class_instance(value):
+        existing_prefix = getattr(value, "_tirx_meta_name", None)
+        if existing_prefix is not None and existing_prefix != prefix:
+            return
+        object.__setattr__(value, "_tirx_meta_name", prefix)
+        instance_owned_resources = getattr(value, "_tirx_meta_owned_resources", [])
+        for field_name, field_value in vars(value).items():
+            if field_name.startswith("_tirx_"):
+                continue
+            _name_meta_value(
+                f"{prefix}_{field_name}",
+                field_value,
+                visited,
+                instance_owned_resources,
+                named_resources,
+            )
+        return
+    if isinstance(value, list | tuple):
+        for i, item in enumerate(value):
+            _name_meta_value(f"{prefix}_{i}", item, visited, owned_resources, named_resources)
+        return
+    if isinstance(value, dict):
+        for i, (key, item) in enumerate(value.items()):
+            part = _sanitize_meta_name_part(key, f"item{i}")
+            _name_meta_value(f"{prefix}_{part}", item, visited, owned_resources, named_resources)
+
+
+def _same_meta_resource(lhs: Any, rhs: Any) -> bool:
+    same_as = getattr(lhs, "same_as", None)
+    if same_as is not None:
+        try:
+            return bool(same_as(rhs))
+        except TypeError:
+            pass
+    return lhs is rhs
+
+
+def _collect_meta_resources(value: Any, visited: set[int] | None = None) -> list[Any]:
+    if visited is None:
+        visited = set()
+    obj_id = id(value)
+    if obj_id in visited:
+        return []
+    visited.add(obj_id)
+
+    resource = _meta_resource_for_value(value)
+    if resource is not None:
+        return [resource]
+    if _is_meta_class_instance(value):
+        owned = []
+        for field_name, field_value in vars(value).items():
+            if field_name.startswith("_tirx_"):
+                continue
+            owned.extend(_collect_meta_resources(field_value, visited))
+        return owned
+    if isinstance(value, list | tuple):
+        owned = []
+        for item in value:
+            owned.extend(_collect_meta_resources(item, visited))
+        return owned
+    if isinstance(value, dict):
+        owned = []
+        for item in value.values():
+            owned.extend(_collect_meta_resources(item, visited))
+        return owned
+    return []
+
+
+def _format_unowned_meta_resource_error(cls: type, record: _MetaResourceRecord, total: int) -> str:
+    count = "" if total == 1 else f" ({total} total)"
+    location = f"{record.filename}:{record.lineno}"
+    if record.colno is not None:
+        location = f"{location}:{record.colno}"
+    message = [
+        f"TIRx meta_class constructor created an unowned resource{count}.",
+        f"  class: {cls.__name__}",
+        f"  location: {location}",
+    ]
+    if record.code:
+        message.extend(["", f"  {record.code}", "  ^ resource must be assigned to self.<field>"])
+    message.extend(
+        [
+            "",
+            "Resources created in a meta_class constructor must be reachable from the",
+            "constructed instance.",
+            "unowned resource at "
+            f"{location}: assign it to self.<field>, or move the allocation into a "
+            "parser-owned assignment.",
+        ]
+    )
+    return "\n".join(message)
+
+
+def _validate_meta_construction_scope(scope: _MetaConstructionScope) -> None:
+    if not scope.created:
+        object.__setattr__(scope.instance, "_tirx_meta_owned_resources", [])
+        return
+    created_resources = [record.value for record in scope.created]
+    owned_resources = _collect_meta_resources(scope.instance)
+    missing = [
+        record
+        for record in scope.created
+        if not any(_same_meta_resource(record.value, owned) for owned in owned_resources)
+    ]
+    if missing:
+        raise ValueError(_format_unowned_meta_resource_error(scope.cls, missing[0], len(missing)))
+    object.__setattr__(scope.instance, "_tirx_meta_owned_resources", created_resources)
+
+
+def name_meta_class_value(prefix: str, value: Any) -> None:
+    """Name all TIR resources owned by a meta_class instance."""
+    _name_meta_value(prefix, value)
 
 
 def launch_thread(
     thread: IterVar | str,  # pylint: disable=redefined-outer-name
-    extent: PrimExpr,
+    extent: Expr,
 ) -> frame.LaunchThreadFrame:
     """Launch a thread.
 
@@ -1235,7 +2290,7 @@ def launch_thread(
     thread : Union[IterVar, str]
         The iteration variable.
 
-    extent : PrimExpr
+    extent : Expr
         The extent of environment thread.
 
     Returns
@@ -1281,9 +2336,8 @@ def env_thread(thread_tag: str, dtype: str = "int32") -> IterVar:
 
 def buffer_store(
     buffer: Buffer,  # pylint: disable=redefined-outer-name
-    value: PrimExpr,
-    indices: list[PrimExpr | slice],
-    predicate: PrimExpr | None = None,
+    value: Expr,
+    indices: list[Expr | slice],
 ) -> None:
     """Buffer store node.
 
@@ -1292,20 +2346,16 @@ def buffer_store(
     buffer : Buffer
         The buffer.
 
-    value : PrimExpr
+    value : Expr
         The value to be stored.
 
-    indices : List[Union[PrimExpr, slice]]
+    indices : List[Union[Expr, slice]]
         The indices location to be stored.
 
-    predicate : Optional[PrimExpr]
-        A vector mask of boolean values indicating which lanes of a vector are to be
-        stored. The number lanes of the mask must be equal to the number of lanes in
-        value.
     """
     from tvm.arith import Analyzer  # pylint: disable=import-outside-toplevel
 
-    if not isinstance(indices, list | tuple | tvm_ffi.Array):
+    if not isinstance(indices, list | tuple | ir.Array):
         indices = [indices]
 
     expr_indices = []
@@ -1321,47 +2371,64 @@ def buffer_store(
                 expr_indices.append(ramp(index.start, step, lanes))
         else:
             expr_indices.append(index)
-    if isinstance(value, bool) and buffer.dtype == "bool":
+    if isinstance(value, bool) and buffer.ty.dtype == "bool":
         value = IntImm("bool", value)
     return _ffi_api.BufferStore(  # type: ignore[attr-defined] # pylint: disable=no-member
-        buffer, value, expr_indices, predicate
+        buffer, value, expr_indices
     )
 
 
-def evaluate(value: PrimExpr) -> None:
+def evaluate(value: Expr) -> None:
     """Evaluate the input expression.
 
     Parameters
     ----------
-    value: PrimExpr
+    value: Expr
         The input expression to evaluate.
     """
     if isinstance(value, str):
         value = StringImm(value)
     if isinstance(value, bool):
-        value = cast(value, "bool")
+        value = IntImm("bool", value)
+    if isinstance(value, tir.BufferRegion):
+        raise TypeError(
+            "T.evaluate does not accept BufferRegion values; "
+            "construct a BufferLoad with explicit indices"
+        )
     return _ffi_api.Evaluate(value)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
+def _ffi_name_to_dtype(name: str) -> str:
+    """Convert an FFI type name to its TVM dtype string.
+
+    Examples: "Float32" -> "float32", "Int8x4" -> "int8x4",
+    "Float8E4M3" -> "float8_e4m3", "Float8E4M3B11FNUZ" -> "float8_e4m3b11fnuz".
+    """
+    import re
+
+    # Insert underscore before E-notation in float8 names (E3M4, E4M3, etc.)
+    s = re.sub(r"(?<=[a-z0-9])E(\d)", r"_e\1", name, flags=re.IGNORECASE)
+    return s.lower()
+
+
 def func_gen(name: str):
-    """Generate a function for each PrimExpr dtype.
+    """Generate a DtypeConstructor for each Expr dtype.
 
     Parameters
     ----------
     name: str
-        The ffi function name to call.
+        The ffi function name to call, e.g. "Float32", "Int32".
     """
+    return DtypeConstructor(name, _ffi_name_to_dtype(name))
 
-    def func(
-        expr: None | PrimExpr | Literal["inf", "-inf", "nan"] | int | float = None,
-        *,
-        is_size_var: bool = False,
-    ) -> PrimExpr:
-        if isinstance(expr, str):
-            expr = float(expr)
-        return getattr(_ffi_api, name)(expr, is_size_var)
 
-    return func
+def static_assert(x: Any, message: str = ""):
+    assert x, message
+
+
+def add_to_parent(stmt: tir.Stmt) -> None:
+    """Add a statement to the parent frame."""
+    _ffi_api.AddToParent(stmt)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
 # pylint: disable=invalid-name
@@ -1369,6 +2436,10 @@ int8 = func_gen("Int8")
 int16 = func_gen("Int16")
 int32 = func_gen("Int32")
 int64 = func_gen("Int64")
+int8x2 = func_gen("Int8x2")
+int16x2 = func_gen("Int16x2")
+int32x2 = func_gen("Int32x2")
+int64x2 = func_gen("Int64x2")
 int8x4 = func_gen("Int8x4")
 int16x4 = func_gen("Int16x4")
 int32x4 = func_gen("Int32x4")
@@ -1394,6 +2465,10 @@ uint8 = func_gen("UInt8")
 uint16 = func_gen("UInt16")
 uint32 = func_gen("UInt32")
 uint64 = func_gen("UInt64")
+uint8x2 = func_gen("UInt8x2")
+uint16x2 = func_gen("UInt16x2")
+uint32x2 = func_gen("UInt32x2")
+uint64x2 = func_gen("UInt64x2")
 uint8x4 = func_gen("UInt8x4")
 uint16x4 = func_gen("UInt16x4")
 uint32x4 = func_gen("UInt32x4")
@@ -1529,79 +2604,90 @@ float4_e2m1fnx32 = func_gen("Float4E2M1FNx32")
 float4_e2m1fnx64 = func_gen("Float4E2M1FNx64")
 
 bfloat16 = func_gen("BFloat16")
+
+# Shorthand aliases
+f16 = float16
+f32 = float32
+f64 = float64
+bf16 = bfloat16
+i8 = int8
+i16 = int16
+i32 = int32
+i64 = int64
+u8 = uint8
+u16 = uint16
+u32 = uint32
+u64 = uint64
 # pylint: enable=invalid-name
 
 
-def boolean(expr: PrimExpr | None = None, is_size_var: bool = False) -> PrimExpr:
+def boolean(expr: Expr | None = None) -> Expr:
     """Construct a new tirx.Var with type boolean or cast expression to type boolean.
 
     Parameters
     ----------
-    expr: PrimExpr
+    expr: Expr
         The expression to be cast.
-
-    is_size_var: bool
-        Whether or not to return a SizeVar instead of Var.
 
     Returns
     -------
-    res : PrimExpr
+    res : Expr
         The new tirx.Var with type boolean or casted expression with type boolean.
     """
-    return _ffi_api.Boolean(expr, is_size_var)  # type: ignore[attr-defined] # pylint: disable=no-member
+    return _ffi_api.Boolean(expr)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
 def handle(
     dtype: str | None = None,
     storage_scope: str = "global",
-    *,
-    is_size_var: bool = False,
 ) -> Var:
     """Create a TIR var that represents a pointer.
 
     Parameters
     ----------
-    dtype: str
-        The data type of the pointer.
+    dtype: str | None
+        The data type of the pointer. If omitted, construct an opaque handle.
 
     storage_scope: str
         The storage scope of the pointer.
 
-    is_size_var: bool
-        Whether or not to return a SizeVar instead of Var.
-
     Returns
     -------
-    res : PrimExpr
+    res : Expr
         The new tirx.Var with type handle or casted expression with type handle.
     """
-    if dtype == "tensormap":
-        return _ffi_api.TensormapHandle()  # type: ignore[attr-defined] # pylint: disable=no-member
-    is_unknown_type = dtype is None
-    if dtype is None:
-        dtype = "void"
+    if dtype in ("TensorMap", "tensormap", "CUtensorMap", "cuTensorMap"):
+        return _ffi_api.TensorMap()  # type: ignore[attr-defined] # pylint: disable=no-member
     return _ffi_api.Handle(  # type: ignore[attr-defined] # pylint: disable=no-member
         dtype,
         storage_scope,
-        is_size_var,
-        is_unknown_type,
     )
 
 
-def void(expr: PrimExpr | None = None, *, is_size_var: bool = False) -> PrimExpr:
+def TensorMap() -> Var:  # pylint: disable=invalid-name
+    """Create a TIRx var that represents a CUDA tensor-map descriptor.
+
+    The host/runtime ABI passes a handle to descriptor storage. CUDA kernel
+    codegen lowers this type to ``const __grid_constant__ CUtensorMap`` when it
+    appears as a kernel parameter.
+    """
+    return _ffi_api.TensorMap()  # type: ignore[attr-defined] # pylint: disable=no-member
+
+
+def void(expr: Expr | None = None) -> Expr:
     """Construct a new tirx.Var with type void or cast expression to type void.
 
     Parameters
     ----------
-    expr: PrimExpr
+    expr: Expr
         The expression to be cast.
 
     Returns
     -------
-    res : PrimExpr
+    res : Expr
         The new tirx.Var with type void or casted expression with type void.
     """
-    return _ffi_api.Void(expr, is_size_var)  # type: ignore[attr-defined] # pylint: disable=no-member
+    return _ffi_api.Void(expr)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
 @deprecated("T.var", "T.{dtype}")
@@ -1624,7 +2710,7 @@ def var(dtype: str, name: str = "") -> Var:
     return Var(name, dtype)  # pylint: disable=no-member
 
 
-def ptr(dtype: str, storage_scope: str = "global", is_size_var: bool = False) -> Var:
+def ptr(dtype: str, storage_scope: str = "global") -> Var:
     """The pointer declaration function.
 
     Parameters
@@ -1635,15 +2721,12 @@ def ptr(dtype: str, storage_scope: str = "global", is_size_var: bool = False) ->
     storage_scope : str
         The storage scope of the pointer.
 
-    is_size_var: bool
-        Whether or not to return a SizeVar instead of Var.
-
     Returns
     -------
     res : Var
         The pointer.
     """
-    return _ffi_api.Ptr(dtype, storage_scope, is_size_var)  # type: ignore[attr-defined] # pylint: disable=no-member
+    return _ffi_api.Ptr(dtype, storage_scope)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
 @deprecated("T.buffer_var", "T.handle")
@@ -1666,39 +2749,39 @@ def buffer_var(dtype: str, storage_scope: str = "global") -> Var:
     return _ffi_api.Ptr(dtype, storage_scope)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
-def min(a: PrimExpr, b: PrimExpr) -> PrimExpr:  # pylint: disable=redefined-builtin
+def min(a: Expr, b: Expr) -> Expr:  # pylint: disable=redefined-builtin
     """Compute the minimum value of two expressions.
 
     Parameters
     ----------
-    a : PrimExpr
+    a : Expr
         The left hand operand
 
-    b : PrimExpr
+    b : Expr
         The right hand operand
 
     Returns
     -------
-    res : PrimExpr
+    res : Expr
         The result expression.
     """
     return _ffi_api.min(a, b)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
-def max(a: PrimExpr, b: PrimExpr) -> PrimExpr:  # pylint: disable=redefined-builtin
+def max(a: Expr, b: Expr) -> Expr:  # pylint: disable=redefined-builtin
     """Compute the maximum value of two expressions.
 
     Parameters
     ----------
-    a : PrimExpr
+    a : Expr
         The left hand operand
 
-    b : PrimExpr
+    b : Expr
         The right hand operand
 
     Returns
     -------
-    res : PrimExpr
+    res : Expr
         The result expression.
     """
     return _ffi_api.max(a, b)  # type: ignore[attr-defined] # pylint: disable=no-member
@@ -1730,17 +2813,17 @@ def iter_var(v: Var | str, dom: ir.Range, iter_type: str, thread_tag: str) -> It
     return IterVar(dom, v, iter_type, thread_tag)
 
 
-def comm_reducer(combiner: Callable, identity: list[PrimExpr]) -> CommReducer:
+def comm_reducer(combiner: Callable, identity: list[Expr]) -> CommReducer:
     """
     Create a CommReducer from lambda inputs/outputs and the identities
 
     Parameters
     ----------
     combiner : Callable
-        A binary function which takes two PrimExpr as input to return a PrimExpr.
+        A binary function which takes two Expr as input to return a Expr.
 
-    identity : List[PrimExpr]
-        A list of types of output PrimExpr.
+    identity : List[Expr]
+        A list of types of output Expr.
 
     Returns
     -------
@@ -1754,7 +2837,7 @@ def comm_reducer(combiner: Callable, identity: list[PrimExpr]) -> CommReducer:
         if isinstance(i, int):
             args.append(Var(name, "int32"))
         else:
-            args.append(Var(name, i.dtype))
+            args.append(Var(name, i.ty))
     res = combiner(*args)
     if not isinstance(res, tuple):
         res = (res,)
@@ -1810,41 +2893,67 @@ def target(
     return Target(target_config, host)
 
 
-def Range(begin: PrimExpr, end: PrimExpr) -> ir.Range:  # pylint: disable=invalid-name
+def Range(begin: Expr, end: Expr) -> ir.Range:  # pylint: disable=invalid-name
     """
     Create a Range object.
 
     Parameters
     ----------
-    begin : PrimExpr
+    begin : Expr
         The begin value of the range.
 
-    end : Optional[PrimExpr]
+    end : Optional[Expr]
         The end value of the range.
     """
     return ir.Range(begin, end)
 
 
-class meta_var:  # pylint: disable=invalid-name
-    """A meta variable used in TVMScript metaprogramming. It means that the value of the variable
-    does not appear in the final TIR, but only stays in the parser.
+if TYPE_CHECKING:
+    C = TypeVar("C")
 
-    Parameters
-    ----------
-    value: Any
-        The meta variable.
-    """
+    def meta_class(cls: C) -> C:
+        return cls
 
-    def __init__(self, value: Any) -> None:
-        self.value = value
+else:
 
-    def __iter__(self):
-        def f():
-            for i in self.value:
-                yield meta_var(i)
+    def _install_meta_class(cls):
+        if cls.__dict__.get("_tirx_meta_class_installed", False):
+            cls._is_meta_class = True
+            return cls
 
-        return f()
+        original_init = getattr(cls, "__init__", object.__init__)
+        original_setattr = getattr(cls, "__setattr__", object.__setattr__)
+        original_init_subclass = getattr(cls, "__init_subclass__", None)
 
+        def __init__(self, *args, **kwargs):
+            with _with_meta_construction_scope(self, type(self)) as scope:
+                original_init(self, *args, **kwargs)
+                _validate_meta_construction_scope(scope)
+
+        def __setattr__(self, name, value):
+            if isinstance(value, scalar_wrapper):
+                value = value.scalar
+            original_setattr(self, name, value)
+
+        @classmethod
+        def __init_subclass__(subcls, **kwargs):
+            if original_init_subclass is not None:
+                original_init_subclass(**kwargs)
+            _install_meta_class(subcls)
+
+        cls.__init__ = __init__
+        cls.__setattr__ = __setattr__
+        cls.__init_subclass__ = __init_subclass__
+        cls._is_meta_class = True
+        cls._tirx_meta_class_installed = True
+        return cls
+
+    def meta_class(cls):
+        """Decorator for utility classes used inside @T.prim_func.
+
+        Instances of decorated classes are treated as parser meta values.
+        """
+        return _install_meta_class(cls)
 
 # pylint: disable=invalid-name
 
@@ -1860,7 +2969,135 @@ def _op_wrapper(func: Callable[P, T]) -> Callable[P, T]:
             kwargs.pop("dtype")
         return func(*args, **kwargs)
 
+    # Expose underlying tir op name for printer registration
+    try:
+        wrapped.__tir_op_name__ = getattr(func, "__name__", None)
+    except Exception:  # pragma: no cover
+        pass
     return wrapped
+
+
+def _dtype_forward(func):
+    @functools.wraps(func)
+    def wrapped(*args, **kwargs):
+        if "dtype" in kwargs:
+            args = (kwargs.pop("dtype"), *args)
+        return func(*args, **kwargs)
+
+    # Expose underlying tir op name for printer registration
+    try:
+        wrapped.__tir_op_name__ = getattr(func, "__name__", None)
+    except Exception:  # pragma: no cover
+        pass
+    return wrapped
+
+
+class WebGPUNamespace:
+    """The WebGPU intrinsics submodule."""
+
+    @staticmethod
+    def subgroup_shuffle(var, lane):
+        if is_buffer_var(var):
+            var = var[0]
+        return _tir_op.call_intrin(var.ty, "tirx.webgpu.subgroup_shuffle", var, lane)
+
+    @staticmethod
+    def subgroup_shuffle_up(var, delta):
+        if is_buffer_var(var):
+            var = var[0]
+        return _tir_op.call_intrin(var.ty, "tirx.webgpu.subgroup_shuffle_up", var, delta)
+
+    @staticmethod
+    def subgroup_shuffle_down(var, delta):
+        if is_buffer_var(var):
+            var = var[0]
+        return _tir_op.call_intrin(var.ty, "tirx.webgpu.subgroup_shuffle_down", var, delta)
+
+
+webgpu = WebGPUNamespace()
+
+
+#
+# Register printer namespace mapping from the builder namespaces so the
+# TVMScript printer emits dotted names that match parser namespaces.
+#
+def _register_script_namespace_printer_names(ns_obj, dotted_prefix):
+    def register_printer_name(op_name, script_name):
+        try:
+            ir.Op.get(op_name)
+        except Exception:
+            return
+        try:
+            _register_op_attr(op_name, "TScriptPrinterName", script_name, level=20)
+        except Exception:
+            pass
+
+    def visit(ns_obj, dotted_prefix):
+        # If the namespace object itself maps to an op via __call__
+        call_op = getattr(ns_obj, "__tir_call_op_name__", None)
+        if call_op:
+            flat_name = f"tirx.{call_op}"
+            for op_name in {flat_name, _tir_op._canonical_device_intrin_name(flat_name)}:
+                register_printer_name(op_name, dotted_prefix)
+        # Walk attributes to find wrapped ops and sub-namespaces
+        for name in dir(ns_obj):
+            if name.startswith("_"):
+                continue
+            try:
+                val = getattr(ns_obj, name)
+            except Exception:
+                continue
+            # Sub-namespace: recurse
+            if hasattr(val, "__dict__") and val.__class__.__name__.endswith("Namespace"):
+                visit(val, f"{dotted_prefix}.{name}")
+                continue
+            # Wrapped op (callable with attached __tir_op_name__)
+            op_name = getattr(val, "__tir_op_name__", None)
+            if callable(val) and op_name:
+                flat_name = f"tirx.{op_name}"
+                script_name = f"{dotted_prefix}.{name}"
+                for full_op_name in {flat_name, _tir_op._canonical_device_intrin_name(flat_name)}:
+                    register_printer_name(full_op_name, script_name)
+
+    visit(ns_obj, dotted_prefix)
+
+
+def register_script_namespace(name: str, namespace: object) -> object:
+    """Register a TVMScript namespace on the TIRx builder facade."""
+    globals()[name] = namespace
+    if "__all__" in globals() and name not in __all__:
+        __all__.append(name)
+
+    import sys  # pylint: disable=import-outside-toplevel
+
+    for module_name in [
+        "tvm.tirx.script.builder",
+        "tvm.tirx.script.parser",
+        "tvm.tirx.script",
+        "tvm.script.tirx",
+    ]:
+        module = sys.modules.get(module_name)
+        if module is None:
+            continue
+        setattr(module, name, namespace)
+        module_all = getattr(module, "__all__", None)
+        if isinstance(module_all, list) and name not in module_all:
+            module_all.append(name)
+
+    _register_script_namespace_printer_names(namespace, name)
+    return namespace
+
+
+def _register_tir_namespace_printer_names():
+    try:
+        _register_script_namespace_printer_names(webgpu, "webgpu")
+    except Exception:
+        # Best-effort registration; avoid import-time hard failure
+        pass
+
+
+# Execute registration on import so printer picks up dotted names
+_register_tir_namespace_printer_names()
 
 
 abs = _op_wrapper(_tir_op.abs)  # pylint: disable=redefined-builtin
@@ -1885,11 +3122,14 @@ erf = _op_wrapper(_tir_op.erf)
 exp = _op_wrapper(_tir_op.exp)
 exp2 = _op_wrapper(_tir_op.exp2)
 exp10 = _op_wrapper(_tir_op.exp10)
+filter = _op_wrapper(_tir_op.filter)  # pylint: disable=redefined-builtin
+selector = _op_wrapper(_tir_op.selector)
 floor = _op_wrapper(_tir_op.floor)
 ceildiv = _op_wrapper(_tir_op.ceildiv)
 floordiv = _op_wrapper(_tir_op.floordiv)
 floormod = _op_wrapper(_tir_op.floormod)
 fmod = _op_wrapper(_tir_op.fmod)
+fma = _op_wrapper(_tir_op.fma)
 hypot = _op_wrapper(_tir_op.hypot)
 if_then_else = _op_wrapper(_tir_op.if_then_else)
 infinity = _op_wrapper(_tir_op.infinity)
@@ -1912,7 +3152,6 @@ popcount = _op_wrapper(_tir_op.popcount)
 pow = _op_wrapper(_tir_op.pow)  # pylint: disable=redefined-builtin
 q_multiply_shift = _op_wrapper(_tir_op.q_multiply_shift)
 q_multiply_shift_per_axis = _op_wrapper(_tir_op.q_multiply_shift_per_axis)
-ret = _op_wrapper(_tir_op.ret)
 continue_loop = _op_wrapper(_tir_op.continue_loop)
 break_loop = _op_wrapper(_tir_op.break_loop)
 round = _op_wrapper(_tir_op.round)  # pylint: disable=redefined-builtin
@@ -1930,7 +3169,9 @@ trunc = _op_wrapper(_tir_op.trunc)
 truncdiv = _op_wrapper(_tir_op.truncdiv)
 truncmod = _op_wrapper(_tir_op.truncmod)
 tvm_access_ptr = _op_wrapper(_tir_op.tvm_access_ptr)
+ptr_byte_offset = _op_wrapper(_tir_op.ptr_byte_offset)
 tvm_throw_last_error = _op_wrapper(_tir_op.tvm_throw_last_error)
+print_buffer = _op_wrapper(_tir_op.print_buffer)
 tvm_stack_alloca = _op_wrapper(_tir_op.tvm_stack_alloca)
 tvm_stack_make_shape = _op_wrapper(_tir_op.tvm_stack_make_shape)
 tvm_stack_make_array = _op_wrapper(_tir_op.tvm_stack_make_array)
@@ -1950,22 +3191,17 @@ tvm_bmma_sync = _op_wrapper(_tir_op.tvm_bmma_sync)
 tvm_fill_fragment = _op_wrapper(_tir_op.tvm_fill_fragment)
 tvm_store_matrix_sync = _op_wrapper(_tir_op.tvm_store_matrix_sync)
 tvm_storage_sync = _tir_op.tvm_storage_sync
+tvm_kernel_replace_point = _op_wrapper(_tir_op.tvm_kernel_replace_point)
+tvm_global_barrier_kinit = _tir_op.tvm_global_barrier_kinit
 tvm_warp_shuffle = _tir_op.tvm_warp_shuffle
 tvm_warp_shuffle_up = _tir_op.tvm_warp_shuffle_up
 tvm_warp_shuffle_down = _tir_op.tvm_warp_shuffle_down
+tvm_warp_shuffle_xor = _tir_op.tvm_warp_shuffle_xor
 tvm_warp_activemask = _tir_op.tvm_warp_activemask
-ptx_wait_group = _op_wrapper(_tir_op.ptx_wait_group)
-ptx_commit_group = _op_wrapper(_tir_op.ptx_commit_group)
-ptx_cp_async_barrier = _op_wrapper(_tir_op.ptx_cp_async_barrier)
-ptx_init_barrier_thread_count = _op_wrapper(_tir_op.ptx_init_barrier_thread_count)
-ptx_arrive_barrier = _op_wrapper(_tir_op.ptx_arrive_barrier)
-ptx_arrive_barrier_expect_tx = _op_wrapper(_tir_op.ptx_arrive_barrier_expect_tx)
-ptx_wait_barrier = _op_wrapper(_tir_op.ptx_wait_barrier)
-make_filled_simdgroup_matrix = _op_wrapper(_tir_op.make_filled_simdgroup_matrix)
-simdgroup_load = _op_wrapper(_tir_op.simdgroup_load)
-simdgroup_store = _op_wrapper(_tir_op.simdgroup_store)
-simdgroup_multiply_accumulate = _op_wrapper(_tir_op.simdgroup_multiply_accumulate)
-create_barriers = _op_wrapper(_tir_op.create_barriers)
+cooperative_tensor_fill = _op_wrapper(_tir_op.cooperative_tensor_fill)
+cooperative_tensor_load = _op_wrapper(_tir_op.cooperative_tensor_load)
+cooperative_tensor_store = _op_wrapper(_tir_op.cooperative_tensor_store)
+cooperative_tensor_multiply_accumulate = _op_wrapper(_tir_op.cooperative_tensor_multiply_accumulate)
 assume = _op_wrapper(_tir_op.assume)
 undef = _op_wrapper(_tir_op.undef)
 TVMBackendAllocWorkspace = _op_wrapper(_tir_op.TVMBackendAllocWorkspace)
@@ -1979,34 +3215,18 @@ anylist_setitem_call_cpacked = _op_wrapper(_tir_op.anylist_setitem_call_cpacked)
 vscale = _op_wrapper(_tir_op.vscale)
 ignore_loop_partition = _op_wrapper(_tir_op.ignore_loop_partition)
 
-
-def _dtype_forward(func):
-    @functools.wraps(func)
-    def wrapped(*args, **kwargs):
-        if "dtype" in kwargs:
-            args = (kwargs.pop("dtype"),) + args
-        return func(*args, **kwargs)
-
-    return wrapped
-
-
 reinterpret = _dtype_forward(_tir_op.reinterpret)
 call_extern = _dtype_forward(_tir_op.call_extern)
 call_intrin = _dtype_forward(_tir_op.call_intrin)
 call_llvm_intrin = _dtype_forward(_tir_op.call_llvm_intrin)
 call_llvm_pure_intrin = _dtype_forward(_tir_op.call_llvm_pure_intrin)
 call_pure_extern = _dtype_forward(_tir_op.call_pure_extern)
-ptx_mma = _dtype_forward(_tir_op.ptx_mma)
-ptx_mma_sp = _dtype_forward(_tir_op.ptx_mma_sp)
-ptx_ldmatrix = _dtype_forward(_tir_op.ptx_ldmatrix)
-ptx_cp_async = _dtype_forward(_tir_op.ptx_cp_async)
-ptx_cp_async_bulk = _dtype_forward(_tir_op.ptx_cp_async_bulk)
-mma_store = _dtype_forward(_tir_op.mma_store)
-mma_fill = _dtype_forward(_tir_op.mma_fill)
 vectorlow = _dtype_forward(_tir_op.vectorlow)
 vectorhigh = _dtype_forward(_tir_op.vectorhigh)
 vectorcombine = _dtype_forward(_tir_op.vectorcombine)
 get_active_lane_mask = _dtype_forward(_tir_op.get_active_lane_mask)
+masked_load = _dtype_forward(_tir_op.masked_load)
+masked_store = _op_wrapper(_tir_op.masked_store)
 dp4a = _dtype_forward(_tir_op.dp4a)
 
 
@@ -2044,11 +3264,16 @@ for base in bases:
         suffix = f"x{lane}" if lane != 1 else ""
         float_types.append(f"{base}{suffix}")
 
-__all__ = float_types + [
+__all__ = [
+    *float_types,
     "int8",
     "int16",
     "int32",
     "int64",
+    "int8x2",
+    "int16x2",
+    "int32x2",
+    "int64x2",
     "int8x4",
     "int16x4",
     "int32x4",
@@ -2073,6 +3298,10 @@ __all__ = float_types + [
     "uint16",
     "uint32",
     "uint64",
+    "uint8x2",
+    "uint16x2",
+    "uint32x2",
+    "uint64x2",
     "uint8x4",
     "uint16x4",
     "uint32x4",
@@ -2093,6 +3322,46 @@ __all__ = float_types + [
     "uint16x64",
     "uint32x64",
     "uint64x64",
+    "float8_e4m3fn",
+    "float8_e5m2",
+    "float4_e2m1fn",
+    "float16",
+    "float32",
+    "float64",
+    "float4_e2m1fnx2",
+    "float8_e4m3fnx4",
+    "float8_e5m2x4",
+    "float4_e2m1fnx4",
+    "float16x2",
+    "float32x2",
+    "float64x2",
+    "float16x4",
+    "float32x4",
+    "float64x4",
+    "float8_e4m3fnx8",
+    "float8_e5m2x8",
+    "float4_e2m1fnx8",
+    "float16x8",
+    "float32x8",
+    "float64x8",
+    "float8_e4m3fnx16",
+    "float8_e5m2x16",
+    "float4_e2m1fnx16",
+    "float16x16",
+    "float32x16",
+    "float64x16",
+    "float8_e4m3fnx32",
+    "float8_e5m2x32",
+    "float4_e2m1fnx32",
+    "float16x32",
+    "float32x32",
+    "float64x32",
+    "float8_e4m3fnx64",
+    "float8_e5m2x64",
+    "float4_e2m1fnx64",
+    "float16x64",
+    "float32x64",
+    "float64x64",
     "bfloat16",
     "buffer",
     "buffer_decl",
@@ -2101,6 +3370,7 @@ __all__ = float_types + [
     "func_name",
     "func_attr",
     "func_ret",
+    "Tuple",
     "match_buffer",
     "sblock",
     "block_name_suffix_context",
@@ -2111,6 +3381,7 @@ __all__ = float_types + [
     "sblock_attr",
     "alloc_buffer",
     "sblock_alloc_buffer",
+    "wg_reg_tile",
     "axis",
     "serial",
     "parallel",
@@ -2120,7 +3391,11 @@ __all__ = float_types + [
     "grid",
     "Assert",
     "attr",
+    "hint",
     "While",
+    "Return",
+    "Break",
+    "Continue",
     "If",
     "Then",
     "Else",
@@ -2169,6 +3444,9 @@ __all__ = float_types + [
     "floordiv",
     "floormod",
     "fmod",
+    "fma",
+    "filter",
+    "selector",
     "hypot",
     "if_then_else",
     "infinity",
@@ -2191,7 +3469,6 @@ __all__ = float_types + [
     "pow",
     "q_multiply_shift",
     "q_multiply_shift_per_axis",
-    "ret",
     "continue_loop",
     "break_loop",
     "reinterpret",
@@ -2210,7 +3487,9 @@ __all__ = float_types + [
     "truncdiv",
     "truncmod",
     "tvm_access_ptr",
+    "ptr_byte_offset",
     "tvm_throw_last_error",
+    "print_buffer",
     "tvm_stack_alloca",
     "tvm_stack_make_shape",
     "tvm_stack_make_array",
@@ -2235,29 +3514,17 @@ __all__ = float_types + [
     "tvm_fill_fragment",
     "tvm_store_matrix_sync",
     "tvm_storage_sync",
+    "tvm_kernel_replace_point",
+    "tvm_global_barrier_kinit",
     "tvm_warp_shuffle",
     "tvm_warp_shuffle_up",
     "tvm_warp_shuffle_down",
+    "tvm_warp_shuffle_xor",
     "tvm_warp_activemask",
-    "ptx_mma",
-    "ptx_mma_sp",
-    "ptx_ldmatrix",
-    "ptx_cp_async",
-    "ptx_cp_async_bulk",
-    "ptx_wait_group",
-    "ptx_commit_group",
-    "ptx_cp_async_barrier",
-    "ptx_init_barrier_thread_count",
-    "ptx_arrive_barrier",
-    "ptx_arrive_barrier_expect_tx",
-    "ptx_wait_barrier",
-    "make_filled_simdgroup_matrix",
-    "simdgroup_load",
-    "simdgroup_store",
-    "simdgroup_multiply_accumulate",
-    "create_barriers",
-    "mma_store",
-    "mma_fill",
+    "cooperative_tensor_fill",
+    "cooperative_tensor_load",
+    "cooperative_tensor_store",
+    "cooperative_tensor_multiply_accumulate",
     "vectorlow",
     "vectorhigh",
     "vectorcombine",
@@ -2284,7 +3551,6 @@ __all__ = float_types + [
     "cast",
     # tvm.tirx.expr
     "Var",
-    "SizeVar",
     "Reduce",
     "FloatImm",
     "IntImm",
@@ -2310,20 +3576,69 @@ __all__ = float_types + [
     "Not",
     "Select",
     "BufferLoad",
-    "ProducerLoad",
     "Ramp",
     "Broadcast",
     "Shuffle",
     "Call",
     "CallEffectKind",
     "let",
+    "Bind",
     "bind",
+    "LetAnnotation",
+    "LocalVectorAnnotation",
+    "DtypeConstructor",
     "Let",
     "IterVar",
     "CommReducer",
     "Range",
     "vscale",
     "get_active_lane_mask",
+    "masked_load",
+    "masked_store",
     "call_kernel",
     "ignore_loop_partition",
 ]
+
+__all__ += [
+    "ComposeLayout",
+    "ExecScope",
+    "Iter",
+    "Layout",
+    "R",
+    "S",
+    "ScopeIdDef",
+    "TensorMap",
+    "TileLayout",
+    "Var",
+    "add_to_parent",
+    "alloc_cast_frag",
+    "alloc_local",
+    "alloc_scalar",
+    "alloc_shared",
+    "alloc_tcgen05_ldst_frag",
+    "cluster_id",
+    "cta_id",
+    "cta_id_in_cluster",
+    "cta_id_in_pair",
+    "decl_scalar",
+    "device_entry",
+    "lane_id",
+    "local_scalar",
+    "meta_class",
+    "register_script_namespace",
+    "scalar_wrapper",
+    "scope_id",
+    "shared_scalar",
+    "smem",
+    "static_assert",
+    "thread_id",
+    "thread_id_in_wg",
+    "tmem",
+    "warp_id",
+    "warp_id_in_wg",
+    "warpgroup_id",
+    "webgpu",
+]
+
+# Shorthand dtype aliases
+__all__ += ["bf16", "f16", "f32", "f64", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"]

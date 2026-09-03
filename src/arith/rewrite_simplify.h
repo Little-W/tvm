@@ -87,37 +87,38 @@ struct RewriteSimplifierStats : ffi::ObjectRef {
 class RewriteSimplifier::Impl : public IRMutatorWithAnalyzer {
  public:
   using IRMutatorWithAnalyzer::VisitExpr_;
+  using IRMutatorWithAnalyzer::VisitPrimExpr;
 
-  explicit Impl(Analyzer* parent) : IRMutatorWithAnalyzer(parent) {}
+  explicit Impl(AnalyzerObj* parent) : IRMutatorWithAnalyzer(parent) {}
 
-  PrimExpr VisitExpr(const PrimExpr& e) override;
+  Expr VisitExpr(const Expr& e) override;
 
   void Update(const Var& var, const PrimExpr& info, bool override_info);
-  PrimExpr VisitExpr_(const AddNode* op) override;
-  PrimExpr VisitExpr_(const SubNode* op) override;
-  PrimExpr VisitExpr_(const MulNode* op) override;
-  PrimExpr VisitExpr_(const DivNode* op) override;
-  PrimExpr VisitExpr_(const ModNode* op) override;
-  PrimExpr VisitExpr_(const FloorDivNode* op) override;
-  PrimExpr VisitExpr_(const FloorModNode* op) override;
-  PrimExpr VisitExpr_(const MinNode* op) override;
-  PrimExpr VisitExpr_(const MaxNode* op) override;
-  PrimExpr VisitExpr_(const EQNode* op) override;
-  PrimExpr VisitExpr_(const NENode* op) override;
-  PrimExpr VisitExpr_(const LTNode* op) override;
-  PrimExpr VisitExpr_(const LENode* op) override;
-  PrimExpr VisitExpr_(const GTNode* op) override;
-  PrimExpr VisitExpr_(const GENode* op) override;
-  PrimExpr VisitExpr_(const AndNode* op) override;
-  PrimExpr VisitExpr_(const OrNode* op) override;
-  PrimExpr VisitExpr_(const NotNode* op) override;
-  PrimExpr VisitExpr_(const SelectNode* op) override;
-  PrimExpr VisitExpr_(const CallNode* op) override;
-  PrimExpr VisitExpr_(const VarNode* op) override;
-  PrimExpr VisitExpr_(const CastNode* op) override;
-  PrimExpr VisitExpr_(const LetNode* op) override;
+  Expr VisitExpr_(const prim::AddNode* op) override;
+  Expr VisitExpr_(const prim::SubNode* op) override;
+  Expr VisitExpr_(const prim::MulNode* op) override;
+  Expr VisitExpr_(const prim::DivNode* op) override;
+  Expr VisitExpr_(const prim::ModNode* op) override;
+  Expr VisitExpr_(const prim::FloorDivNode* op) override;
+  Expr VisitExpr_(const prim::FloorModNode* op) override;
+  Expr VisitExpr_(const prim::MinNode* op) override;
+  Expr VisitExpr_(const prim::MaxNode* op) override;
+  Expr VisitExpr_(const prim::EQNode* op) override;
+  Expr VisitExpr_(const prim::NENode* op) override;
+  Expr VisitExpr_(const prim::LTNode* op) override;
+  Expr VisitExpr_(const prim::LENode* op) override;
+  Expr VisitExpr_(const prim::GTNode* op) override;
+  Expr VisitExpr_(const prim::GENode* op) override;
+  Expr VisitExpr_(const prim::AndNode* op) override;
+  Expr VisitExpr_(const prim::OrNode* op) override;
+  Expr VisitExpr_(const prim::NotNode* op) override;
+  Expr VisitExpr_(const prim::SelectNode* op) override;
+  Expr VisitExpr_(const CallNode* op) override;
+  Expr VisitExpr_(const VarNode* op) override;
+  Expr VisitExpr_(const prim::CastNode* op) override;
+  Expr VisitExpr_(const prim::LetNode* op) override;
 
-  std::function<void()> EnterConstraint(const PrimExpr& constraint);
+  std::function<void()> EnterConstraint(const PrimExpr& constraint, bool is_assume);
 
   /*! \brief Enable an optional extension or extensions
    *
@@ -134,6 +135,13 @@ class RewriteSimplifier::Impl : public IRMutatorWithAnalyzer {
   void ResetStatsCounters() { stats_ = {}; }
 
   void SetMaximumRewriteSteps(int64_t maximum) { maximum_rewrite_steps_ = maximum; }
+
+  void CopyFrom(const Impl& other) {
+    var_map_ = other.var_map_;
+    literal_constraints_ = other.literal_constraints_;
+    enabled_extensions_ = other.enabled_extensions_;
+    maximum_rewrite_steps_ = other.maximum_rewrite_steps_;
+  }
 
  protected:
   int64_t maximum_rewrite_steps_{0};
@@ -186,7 +194,7 @@ class RewriteSimplifier::Impl : public IRMutatorWithAnalyzer {
    * \param op The let expr.
    * \return The inline decision.
    */
-  bool CanInlineLet(const LetNode* op);
+  bool CanInlineLet(const prim::LetNode* op);
 
   /*! \brief Internal function to apply constraints
    *
@@ -202,21 +210,21 @@ class RewriteSimplifier::Impl : public IRMutatorWithAnalyzer {
    * These are separate from the VisitExpr_(const LTNode*) method, as
    * they may required from rewrites of LT or LE.
    */
-  PrimExpr ApplyRewriteRules(LT node);
+  PrimExpr ApplyRewriteRules(prim::LT node);
 
   /*! \brief Rewrite rules for Equal comparisons
    *
    * These are separate from the VisitExpr_(const EQNode*) method, as
    * they may required from rewrites of LE or NE.
    */
-  PrimExpr ApplyRewriteRules(EQ node);
+  PrimExpr ApplyRewriteRules(prim::EQ node);
 
   /*! \brief Rewrite rules for Equal comparisons
    *
    * These are separate from the VisitExpr_(const EQNode*) method, as
    * they may required from rewrites of LT, LE, or NE.
    */
-  PrimExpr ApplyRewriteRules(Not node);
+  PrimExpr ApplyRewriteRules(prim::Not node);
 
  private:
   CompareResult TryCompareUsingKnownInequalities(const PrimExpr& x, const PrimExpr& y);
@@ -245,7 +253,7 @@ class RewriteSimplifier::Impl : public IRMutatorWithAnalyzer {
     if (recur_depth_ >= kMaxRecurDepth) return x;
     ++recur_depth_;
     stats_.max_recursive_depth = std::max(recur_depth_, stats_.max_recursive_depth);
-    PrimExpr res = this->VisitExpr(x);
+    PrimExpr res = this->VisitPrimExpr(x);
     --recur_depth_;
     return res;
   }

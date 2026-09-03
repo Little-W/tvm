@@ -25,6 +25,7 @@
 #include <tvm/ffi/cast.h>
 #include <tvm/ffi/extra/json.h>
 #include <tvm/ffi/extra/serialization.h>
+#include <tvm/ir/prim/expr.h>
 #include <tvm/s_tir/schedule/instruction.h>
 #include <tvm/s_tir/schedule/schedule.h>
 #include <tvm/s_tir/schedule/state.h>
@@ -53,6 +54,7 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 /*!
  * \brief Convert an array of loop StmtSRefs to an array of loops
@@ -166,7 +168,7 @@ inline bool IsSingleStmt(const Stmt& stmt) {
  */
 inline IterVar IterVarFromLoop(const For& loop, ffi::String name, IterVarType iter_var_type) {
   return IterVar(Range::FromMinExtent(loop->min, loop->extent),
-                 Var(std::move(name), loop->loop_var.dtype()), iter_var_type);
+                 PrimVar(std::move(name), loop->loop_var.ty()), iter_var_type);
 }
 
 /*!
@@ -227,9 +229,9 @@ inline const int64_t* GetLoopIntExtent(const StmtSRef& loop_sref) {
  */
 inline ffi::Optional<Var> AnalyzeVarWithShift(const PrimExpr& expr,
                                               ffi::Optional<IntImm>* constant) {
-  if (const auto* var = expr.as<VarNode>()) {
+  if (auto var = expr.as<PrimVar>()) {
     *constant = std::nullopt;
-    return ffi::GetRef<Var>(var);
+    return static_cast<Var>(var.value());
   }
   arith::PVar<Var> var;
   arith::PVar<IntImm> shift;
@@ -241,7 +243,7 @@ inline ffi::Optional<Var> AnalyzeVarWithShift(const PrimExpr& expr,
   // match: "var - shift"
   if ((var - shift).Match(expr)) {
     IntImm result = shift.Eval();
-    *constant = IntImm(result->dtype, -result->value);
+    *constant = IntImm(result.ty(), -result->value);
     return var.Eval();
   }
   return std::nullopt;
@@ -261,7 +263,7 @@ inline ffi::Optional<TObjectRef> GetAnn(const TStmtNode* stmt, const ffi::String
   const ffi::Map<ffi::String, ffi::Any>* annotations = &stmt->annotations;
   for (const auto& ann : *annotations) {
     if (ann.first == ann_key) {
-      return Downcast<TObjectRef>(ann.second);
+      return ann.second.cast<TObjectRef>();
     }
   }
   return std::nullopt;
@@ -306,8 +308,8 @@ inline bool HasAnn(const StmtSRef& sref, const ffi::String& ann_key, const ffi::
  * \return Whether a Block/For has a specific pair of annotation key and values
  */
 inline bool HasAnn(const StmtSRef& sref, const ffi::String& ann_key, bool ann_val) {
-  ffi::Optional<Bool> result = GetAnn<Bool>(sref, ann_key);
-  return result.defined() && result.value() == ann_val;
+  ffi::Optional<bool> result = GetAnn<bool>(sref, ann_key);
+  return result.has_value() && result.value() == ann_val;
 }
 
 /********** Helper Functions for RuleAddRFactor and RuleCrossThreadReduction **********/

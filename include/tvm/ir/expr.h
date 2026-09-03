@@ -24,173 +24,112 @@
 #ifndef TVM_IR_EXPR_H_
 #define TVM_IR_EXPR_H_
 
+#include <tvm/ffi/dtype.h>
+#include <tvm/ffi/extra/dataclass.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ffi/string.h>
-#include <tvm/ir/cast.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/base_expr.h>
 #include <tvm/ir/cow.h>
-#include <tvm/ir/repr.h>
 #include <tvm/ir/source_map.h>
-#include <tvm/ir/type.h>
-#include <tvm/script/printer/config.h>
 
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <string>
-#include <type_traits>
 
 namespace tvm {
 
 // Forward-declare VirtualDevice to avoid circular imports.
 class VirtualDevice;
 
-/*!
- * \brief Base type of all the expressions.
- * \sa Expr
- */
-class BaseExprNode : public ffi::Object {
+/*! \brief Tuple container */
+class TupleNode : public ExprNode {
  public:
-  /*!
-   * \brief Span that points to the original source code.
-   *        Reserved debug information.
-   */
-  mutable Span span;
+  /*! \brief The fields of the tuple. */
+  ffi::Array<Expr> fields;
 
   static void RegisterReflection() {
     namespace refl = tvm::ffi::reflection;
-    // span do not participate in structural equal and hash.
-    refl::ObjectDef<BaseExprNode>().def_ro("span", &BaseExprNode::span, refl::DefaultValue(Span()),
-                                           refl::AttachFieldFlag::SEqHashIgnore());
+    refl::ObjectDef<TupleNode>().def_ro("fields", &TupleNode::fields);
   }
 
-  static constexpr TVMFFISEqHashKind _type_s_eq_hash_kind = kTVMFFISEqHashKindTreeNode;
-
-  static constexpr const uint32_t _type_child_slots = 64;
-  TVM_FFI_DECLARE_OBJECT_INFO("ir.BaseExpr", BaseExprNode, ffi::Object);
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("ir.Tuple", TupleNode, ExprNode);
 };
 
-/*!
- * \brief Managed reference to BaseExprNode.
- * \sa BaseExprNode
- */
-class BaseExpr : public ffi::ObjectRef {
- public:
-  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(BaseExpr, ffi::ObjectRef, BaseExprNode);
-};
-
-/*!
- * \brief Base node of all primitive expressions.
- *
- *  A primitive expression deals with low-level
- *  POD data types and handles without
- *  doing life-cycle management for objects.
- *
- *  PrimExpr is used in the low-level code
- *  optimizations and integer analysis.
- *
- * \sa PrimExpr
- */
-class PrimExprNode : public BaseExprNode {
+/*! \brief Managed reference to TupleNode. */
+class Tuple : public Expr {
  public:
   /*!
-   * \brief The runtime data type of the primitive expression.
-   *
-   * runtime::DataType(dtype) provides coarse grained type information
-   * during compile time and runtime. It is eagerly built in
-   * PrimExpr expression construction and can be used for
-   * quick type checking.
-   *
-   * dtype is sufficient to decide the Type of the PrimExpr
-   * when it corresponds to POD value types such as i32.
-   *
-   * When dtype is DataType::Handle(), the expression could corresponds to
-   * a more fine-grained Type, and we can get the type by running lazy type inference.
+   * \brief Construct a tuple from its fields.
+   * \param fields The fields of the tuple.
+   * \param span The source span of the expression.
    */
-  DataType dtype;
+  TVM_DLL explicit Tuple(ffi::Array<Expr> fields, Span span = Span());
+
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(Tuple, Expr, TupleNode);
+  TVM_DEFINE_OBJECT_REF_COW_METHOD(TupleNode);
+};
+
+/*! \brief Get the index-th field out of a tuple. */
+class TupleGetItemNode : public ExprNode {
+ public:
+  /*! \brief The tuple expression. */
+  Expr tuple;
+  /*! \brief The field index. */
+  int index;
 
   static void RegisterReflection() {
     namespace refl = tvm::ffi::reflection;
-    refl::ObjectDef<PrimExprNode>().def_ro("dtype", &PrimExprNode::dtype);
+    refl::ObjectDef<TupleGetItemNode>()
+        .def_ro("tuple_value", &TupleGetItemNode::tuple)
+        .def_ro("index", &TupleGetItemNode::index);
   }
 
-  TVM_OBJECT_ENABLE_SCRIPT_PRINTER();
-
-  static constexpr const uint32_t _type_child_slots = 40;
-  TVM_FFI_DECLARE_OBJECT_INFO("ir.PrimExpr", PrimExprNode, BaseExprNode);
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("ir.TupleGetItem", TupleGetItemNode, ExprNode);
 };
 
-/*!
- * \brief Reference to PrimExprNode.
- * \sa PrimExprNode
- */
-class PrimExpr : public BaseExpr {
+/*! \brief Managed reference to TupleGetItemNode. */
+class TupleGetItem : public Expr {
  public:
   /*!
-   * \brief construct from integer.
-   * \param value The value to be constructed.
+   * \brief Construct a tuple field projection.
+   * \param tuple The tuple to get an element from.
+   * \param index The field index.
+   * \param span The source span of the expression.
    */
-  TVM_DLL PrimExpr(int32_t value);  // NOLINT(*)
-  /*!
-   * \brief construct from float.
-   * \param value The value to be constructed.
-   */
-  TVM_DLL PrimExpr(float value);  // NOLINT(*)
+  TVM_DLL TupleGetItem(Expr tuple, int index, Span span = Span());
 
-  /*! \return the data type of this expression. */
-  DataType dtype() const { return static_cast<const PrimExprNode*>(get())->dtype; }
-
-  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(PrimExpr, BaseExpr, PrimExprNode);
-
-  /*!
-   * \brief construct from string to form a StringImm.
-   * \param value The value to be constructed.
-   */
-  TVM_DLL static PrimExpr ConvertFallbackValue(ffi::String value);  // NOLINT(*)
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(TupleGetItem, Expr, TupleGetItemNode);
+  TVM_DEFINE_OBJECT_REF_COW_METHOD(TupleGetItemNode);
 };
 
-/*!
- * \brief Base class for other IR constructs that can be converted to PrimExpr.
- * This is useful for the FFI to convert the expressions to PrimExpr.
- * \sa PrimExpr
- */
-class PrimExprConvertibleNode : public ffi::Object {
+/*! \brief Load a value from an indexed expression source. */
+class TensorLoadNode : public ExprNode {
  public:
-  virtual ~PrimExprConvertibleNode() {}
-  virtual PrimExpr ToPrimExpr() const = 0;
-  TVM_FFI_DECLARE_OBJECT_INFO("ir.PrimExprConvertible", PrimExprConvertibleNode, ffi::Object);
-};
+  /*! \brief The indexed source expression. */
+  Expr source;
+  /*! \brief The indices at which the source is loaded. */
+  ffi::Array<PrimExpr> indices;
 
-/*!
- * \brief Managed reference to PrimExprConvertibleNode.
- * \sa PrimExprConvertibleNode
- */
-class PrimExprConvertible : public ffi::ObjectRef {
- public:
-  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(PrimExprConvertible, ffi::ObjectRef,
-                                             PrimExprConvertibleNode);
-};
-
-namespace ffi {
-// define automatic conversion from bool, int64_t, double, ffi::String to PrimExpr
-// These functions are declared early to avoid circular dependency
-template <>
-inline constexpr bool use_default_type_traits_v<PrimExpr> = false;
-
-template <>
-struct TypeTraits<PrimExpr>
-    : public ObjectRefWithFallbackTraitsBase<PrimExpr, StrictBool, int64_t, double, ffi::String,
-                                             PrimExprConvertible> {
-  TVM_FFI_INLINE static PrimExpr ConvertFallbackValue(StrictBool value);
-  TVM_FFI_INLINE static PrimExpr ConvertFallbackValue(int64_t value);
-  TVM_FFI_INLINE static PrimExpr ConvertFallbackValue(double value);
-  TVM_FFI_INLINE static PrimExpr ConvertFallbackValue(ffi::String value) {
-    return PrimExpr::ConvertFallbackValue(value);
+  static void RegisterReflection() {
+    namespace refl = tvm::ffi::reflection;
+    refl::ObjectDef<TensorLoadNode>()
+        .def_ro("source", &TensorLoadNode::source, refl::AttachFieldFlag::SEqHashDefRecursive())
+        .def_ro("indices", &TensorLoadNode::indices);
   }
-  TVM_FFI_INLINE static PrimExpr ConvertFallbackValue(PrimExprConvertible value) {
-    return value->ToPrimExpr();
-  }
+
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("ir.TensorLoad", TensorLoadNode, ExprNode);
 };
-}  // namespace ffi
+
+/*! \brief Managed reference to TensorLoadNode. */
+class TensorLoad : public PrimExpr {
+ public:
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(TensorLoad, PrimExpr, TensorLoadNode);
+  static constexpr bool _type_container_is_exact = true;
+  TVM_DEFINE_OBJECT_REF_COW_METHOD(TensorLoadNode);
+};
 
 /*!
  * \brief add operator
@@ -407,40 +346,43 @@ TVM_DLL PrimExpr operator^(PrimExpr a, PrimExpr b);
 TVM_DLL PrimExpr operator~(PrimExpr a);
 
 /*!
- * \brief Base node of all non-primitive expressions.
+ * \brief A local variable in the IR.
  *
- * RelaxExpr supports tensor and functions as first class citizen.
- * The life-cycle of the corresponding
- * objects are implicitly managed by the language.
- *
- * \sa RelaxExpr
+ * Variables are uniquely identified by their object identity.  The name is a
+ * hint for printing and does not participate in structural equality or
+ * hashing.
  */
-class RelaxExprNode : public BaseExprNode {
+class VarNode : public ExprNode {
  public:
-  /*!
-   * \brief Stores the result of structure information of the
-   *        expression that encapsulate both static shape and
-   *        runtime information such as shape.
-   */
-  mutable ffi::Optional<ffi::ObjectRef> struct_info_ = ffi::Optional<ffi::ObjectRef>();
+  /*! \brief The variable name. */
+  ffi::String name;
 
   static void RegisterReflection() {
     namespace refl = tvm::ffi::reflection;
-    refl::ObjectDef<RelaxExprNode>().def_ro("struct_info_", &RelaxExprNode::struct_info_,
-                                            refl::AttachFieldFlag::SEqHashIgnore());
+    refl::ObjectDef<VarNode>().def_ro("name", &VarNode::name,
+                                      refl::AttachFieldFlag::SEqHashIgnore());
   }
 
-  static constexpr const uint32_t _type_child_slots = 22;
-  TVM_FFI_DECLARE_OBJECT_INFO("ir.RelaxExpr", RelaxExprNode, BaseExprNode);
+  static constexpr TVMFFISEqHashKind _type_s_eq_hash_kind = kTVMFFISEqHashKindFreeVar;
+  static constexpr const uint32_t _type_child_slots = 1;
+  TVM_FFI_DECLARE_OBJECT_INFO("ir.Var", VarNode, ExprNode);
 };
 
-/*!
- * \brief Managed reference to RelaxExprNode.
- * \sa RelaxExprNode
- */
-class RelaxExpr : public BaseExpr {
+/*! \brief Managed reference to VarNode. */
+class Var : public Expr {
  public:
-  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(RelaxExpr, BaseExpr, RelaxExprNode);
+  TVM_DLL explicit Var(ffi::String name, ffi::Optional<Type> ty_annotation, Span span = Span());
+
+  /*! \brief Return a fresh ordinary Var with the same type and a new name. */
+  TVM_DLL Var CopyWithName(const ffi::String& name) const;
+
+  /*! \brief Return a fresh ordinary Var with a suffix appended to its name. */
+  TVM_DLL Var CopyWithSuffix(const ffi::String& suffix) const;
+
+  /*! \brief Return a fresh ordinary Var with a new primitive type. */
+  TVM_DLL Var CopyWithDType(PrimType dtype) const;
+
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(Var, Expr, VarNode);
 };
 
 class GlobalVar;
@@ -452,7 +394,7 @@ class GlobalVar;
  *
  * \sa GlobalVarNode
  */
-class GlobalVarNode : public RelaxExprNode {
+class GlobalVarNode : public ExprNode {
  public:
   /*! \brief The name of the variable, this only acts as a hint. */
   ffi::String name_hint;
@@ -460,6 +402,11 @@ class GlobalVarNode : public RelaxExprNode {
   static void RegisterReflection() {
     namespace refl = tvm::ffi::reflection;
     refl::ObjectDef<GlobalVarNode>().def_ro("name_hint", &GlobalVarNode::name_hint);
+    // A GlobalVar identifies a module-level symbol.  Its type is derived from the
+    // corresponding function definition and is not part of the symbol identity.
+    refl::TypeAttrDef<GlobalVarNode>()
+        .def("__s_equal__", &GlobalVarNode::SEqual)
+        .def("__s_hash__", &GlobalVarNode::SHash);
   }
 
   bool SEqual(const GlobalVarNode* other,
@@ -472,26 +419,72 @@ class GlobalVarNode : public RelaxExprNode {
   }
 
   static constexpr TVMFFISEqHashKind _type_s_eq_hash_kind = kTVMFFISEqHashKindFreeVar;
-  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("ir.GlobalVar", GlobalVarNode, RelaxExprNode);
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("ir.GlobalVar", GlobalVarNode, ExprNode);
 };
 
 /*!
  * \brief Managed reference to GlobalVarNode.
  * \sa GlobalVarNode
  */
-class GlobalVar : public RelaxExpr {
+class GlobalVar : public Expr {
  public:
   TVM_DLL explicit GlobalVar(ffi::String name_hint, Span span = {});
 
-  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(GlobalVar, RelaxExpr, GlobalVarNode);
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(GlobalVar, Expr, GlobalVarNode);
   TVM_DEFINE_OBJECT_REF_COW_METHOD(GlobalVarNode);
+};
+
+/*!
+ * \brief Call corresponds to callable invocation.
+ */
+class CallNode : public ExprNode {
+ public:
+  /*!
+   * \brief The operator/function being invoked.
+   *
+   * It can be an Op, a GlobalVar, a local function value, or another callable
+   * expression.
+   */
+  Expr op;
+
+  /*! \brief The arguments of the call. */
+  ffi::Array<Expr> args;
+
+  /*! \brief The additional attributes. */
+  Attrs attrs;
+
+  /*! \brief The type information arguments passed to the callee. */
+  ffi::Array<Type> ty_args;
+
+  static void RegisterReflection() {
+    namespace refl = tvm::ffi::reflection;
+    refl::ObjectDef<CallNode>()
+        .def_ro("op", &CallNode::op)
+        .def_ro("args", &CallNode::args)
+        .def_ro("attrs", &CallNode::attrs)
+        .def_ro("ty_args", &CallNode::ty_args);
+  }
+
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("ir.Call", CallNode, ExprNode);
+};
+
+/*!
+ * \brief Managed reference to CallNode.
+ */
+class Call : public Expr {
+ public:
+  TVM_DLL Call(Type ret_ty, Expr op, ffi::Array<Expr> args, Attrs attrs = Attrs(),
+               ffi::Array<Type> ty_args = ffi::Array<Type>(), Span span = Span());
+
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(Call, Expr, CallNode);
+  TVM_DEFINE_OBJECT_REF_COW_METHOD(CallNode);
 };
 
 /*!
  * \brief Constant integer literals in the program.
  * \sa IntImm
  */
-class IntImmNode : public PrimExprNode {
+class IntImmNode : public ExprNode {
  public:
   /*! \brief the Internal value. */
   int64_t value;
@@ -500,7 +493,7 @@ class IntImmNode : public PrimExprNode {
     namespace refl = tvm::ffi::reflection;
     refl::ObjectDef<IntImmNode>().def_ro("value", &IntImmNode::value);
   }
-  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("ir.IntImm", IntImmNode, PrimExprNode);
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("ir.IntImm", IntImmNode, ExprNode);
 };
 
 /*!
@@ -512,13 +505,41 @@ class IntImm : public PrimExpr {
  public:
   /*!
    * \brief Constructor.
-   * \param dtype The data type of the value.
+   * \param value_ty The primitive type of the value.
    * \param value The internal value.
    * \param span The location of this object in the source code.
    */
-  TVM_DLL IntImm(DataType dtype, int64_t value, Span span = Span());
+  TVM_DLL IntImm(PrimType value_ty, int64_t value, Span span = Span());
+
+  /*!
+   * \brief Construct a scalar boolean constant.
+   * \param value The boolean value.
+   * \param span The location of this object in the source code.
+   */
+  static IntImm Bool(bool value, Span span = Span()) {
+    return IntImm(PrimType::Bool(), value, span);
+  }
+
+  /*!
+   * \brief Construct a scalar int32 constant.
+   * \param value The integer value.
+   * \param span The location of this object in the source code.
+   */
+  static IntImm Int32(int64_t value, Span span = Span()) {
+    return IntImm(PrimType::Int(32), value, span);
+  }
+
+  /*!
+   * \brief Construct a scalar int64 constant.
+   * \param value The integer value.
+   * \param span The location of this object in the source code.
+   */
+  static IntImm Int64(int64_t value, Span span = Span()) {
+    return IntImm(PrimType::Int(64), value, span);
+  }
 
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(IntImm, PrimExpr, IntImmNode);
+  static constexpr bool _type_container_is_exact = true;
   TVM_DEFINE_OBJECT_REF_COW_METHOD(IntImmNode);
 };
 
@@ -526,7 +547,7 @@ class IntImm : public PrimExpr {
  * \brief Constant floating point literals in the program.
  * \sa FloatImm
  */
-class FloatImmNode : public PrimExprNode {
+class FloatImmNode : public ExprNode {
  public:
   /*! \brief The constant value content. */
   double value;
@@ -535,7 +556,7 @@ class FloatImmNode : public PrimExprNode {
     namespace refl = tvm::ffi::reflection;
     refl::ObjectDef<FloatImmNode>().def_ro("value", &FloatImmNode::value);
   }
-  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("ir.FloatImm", FloatImmNode, PrimExprNode);
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("ir.FloatImm", FloatImmNode, ExprNode);
 };
 
 /*!
@@ -547,116 +568,15 @@ class FloatImm : public PrimExpr {
  public:
   /*!
    * \brief Constructor.
-   * \param dtype The data type of the value.
+   * \param value_ty The primitive type of the value.
    * \param value The internal value.
    * \param span The location in the source code.
    */
-  TVM_DLL FloatImm(DataType dtype, double value, Span span = Span());
+  TVM_DLL FloatImm(PrimType value_ty, double value, Span span = Span());
 
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(FloatImm, PrimExpr, FloatImmNode);
+  static constexpr bool _type_container_is_exact = true;
   TVM_DEFINE_OBJECT_REF_COW_METHOD(FloatImmNode);
-};
-
-/*!
- * \brief Boolean constant.
- *
- *  This reference type is useful to add additional compile-time
- *  type checks and helper functions for Integer equal comparisons.
- */
-class Bool : public IntImm {
- public:
-  explicit Bool(bool value, Span span = Span()) : IntImm(DataType::Bool(), value, span) {}
-  Bool operator!() const { return Bool((*this)->value == 0); }
-  operator bool() const { return (*this)->value != 0; }
-
-  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(Bool, IntImm, IntImmNode);
-};
-
-// Overload operators to make sure we have the most fine grained types.
-inline Bool operator||(const Bool& a, bool b) { return Bool(a.operator bool() || b); }
-inline Bool operator||(bool a, const Bool& b) { return Bool(a || b.operator bool()); }
-inline Bool operator||(const Bool& a, const Bool& b) {
-  return Bool(a.operator bool() || b.operator bool());
-}
-inline Bool operator&&(const Bool& a, bool b) { return Bool(a.operator bool() && b); }
-inline Bool operator&&(bool a, const Bool& b) { return Bool(a && b.operator bool()); }
-inline Bool operator&&(const Bool& a, const Bool& b) {
-  return Bool(a.operator bool() && b.operator bool());
-}
-
-inline bool operator==(const Bool& a, bool b) { return a.operator bool() == b; }
-inline bool operator==(bool a, const Bool& b) { return a == b.operator bool(); }
-inline bool operator==(const Bool& a, const Bool& b) {
-  return a.operator bool() == b.operator bool();
-}
-
-/*!
- * \brief Container of constant int that adds more constructors.
- *
- * This is used to store and automate type check
- * attributes that must be constant integer.
- *
- * \sa IntImm
- */
-class Integer : public IntImm {
- public:
-  Integer() {}
-  /*!
-   * \brief constructor from node.
-   */
-  explicit Integer(ffi::ObjectPtr<IntImmNode> node) : IntImm(node) {}
-  /*!
-   * \brief constructor with UnsafeInit
-   */
-  explicit Integer(ffi::UnsafeInit tag) : IntImm(tag) {}
-  /*!
-   * \brief Construct integer from int value.
-   */
-  Integer(int value, Span span = Span()) : IntImm(DataType::Int(32), value, span) {}  // NOLINT(*)
-  /*!
-   * \brief Construct integer from int imm.
-   * \param other The other value.
-   */
-  Integer(IntImm other) : IntImm(std::move(other)) {}  // NOLINT(*)
-  /*!
-   * \brief Constructor from enum
-   * \tparam Enum The enum type.
-   * \param value The enum value.
-   */
-  template <typename Enum, typename = typename std::enable_if<std::is_enum<Enum>::value>::type>
-  explicit Integer(Enum value) : Integer(static_cast<int>(value)) {
-    static_assert(std::is_same<int, typename std::underlying_type<Enum>::type>::value,
-                  "declare enum to be enum int to use visitor");
-  }
-  /*!
-   * \brief Assign an expression to integer.
-   * \param other another expression.
-   */
-  Integer& operator=(const IntImm& other) {
-    data_ = ffi::details::ObjectUnsafe::ObjectPtrFromObjectRef<ffi::Object>(other);
-    return *this;
-  }
-  /*!
-   * \brief convert to int64_t
-   */
-  int64_t IntValue() const {
-    TVM_FFI_ICHECK(data_ != nullptr) << " Trying to reference a null Integer";
-    return (*this)->value;
-  }
-  // comparators
-  Bool operator==(int other) const {
-    if (data_ == nullptr) return Bool(false);
-    return Bool((*this)->value == other);
-  }
-  Bool operator!=(int other) const { return !(*this == other); }
-  template <typename Enum, typename = typename std::enable_if<std::is_enum<Enum>::value>::type>
-  Bool operator==(Enum other) const {
-    return *this == static_cast<int>(other);
-  }
-  template <typename Enum, typename = typename std::enable_if<std::is_enum<Enum>::value>::type>
-  Bool operator!=(Enum other) const {
-    return *this != static_cast<int>(other);
-  }
 };
 
 /*! \brief range over one dimension */
@@ -712,6 +632,13 @@ class Range : public ffi::ObjectRef {
 };
 
 namespace ffi {
+template <>
+inline constexpr bool object_ref_contains_v<PrimExpr, IntImmNode> = true;
+template <>
+inline constexpr bool object_ref_contains_v<PrimExpr, FloatImmNode> = true;
+template <>
+inline constexpr bool object_ref_contains_v<PrimExpr, TensorLoadNode> = true;
+
 // Type traits to enable automatic conversion into IntImm, Integer, and Bool
 // when called through the FFI
 template <>
@@ -721,21 +648,11 @@ inline constexpr bool use_default_type_traits_v<IntImm> = false;
 template <>
 struct TypeTraits<IntImm> : public ObjectRefWithFallbackTraitsBase<IntImm, int64_t> {
   TVM_FFI_INLINE static IntImm ConvertFallbackValue(int64_t value) {
-    auto dtype =
+    auto value_ty =
         (value > std::numeric_limits<int>::max() || value < std::numeric_limits<int>::min())
-            ? DataType::Int(64)
-            : DataType::Int(32);
-    return IntImm(dtype, value);
-  }
-};
-
-template <>
-inline constexpr bool use_default_type_traits_v<Integer> = false;
-
-template <>
-struct TypeTraits<Integer> : public ObjectRefWithFallbackTraitsBase<Integer, int64_t> {
-  TVM_FFI_INLINE static Integer ConvertFallbackValue(int64_t value) {
-    return Integer(TypeTraits<IntImm>::ConvertFallbackValue(value));
+            ? PrimType::Int(64)
+            : PrimType::Int(32);
+    return IntImm(value_ty, value);
   }
 };
 
@@ -745,34 +662,13 @@ inline constexpr bool use_default_type_traits_v<FloatImm> = false;
 template <>
 struct TypeTraits<FloatImm> : public ObjectRefWithFallbackTraitsBase<FloatImm, double> {
   TVM_FFI_INLINE static FloatImm ConvertFallbackValue(double value) {
-    return FloatImm(runtime::DataType::Float(32), value);
+    return FloatImm(PrimType::Float(32), value);
   }
 };
-
-template <>
-inline constexpr bool use_default_type_traits_v<Bool> = false;
-
-template <>
-struct TypeTraits<Bool> : public ObjectRefWithFallbackTraitsBase<Bool, int64_t> {
-  TVM_FFI_INLINE static Bool ConvertFallbackValue(int64_t value) { return Bool(value != 0); }
-};
-
-// define automatic conversion from bool, int64_t, double to PrimExpr
-TVM_FFI_INLINE PrimExpr TypeTraits<PrimExpr>::ConvertFallbackValue(StrictBool value) {
-  return IntImm(DataType::Bool(), value, Span());
-}
-
-TVM_FFI_INLINE PrimExpr TypeTraits<PrimExpr>::ConvertFallbackValue(int64_t value) {
-  return TypeTraits<IntImm>::ConvertFallbackValue(value);
-}
-
-TVM_FFI_INLINE PrimExpr TypeTraits<PrimExpr>::ConvertFallbackValue(double value) {
-  return TypeTraits<FloatImm>::ConvertFallbackValue(value);
-}
 }  // namespace ffi
 }  // namespace tvm
 
-/* \brief Allow tvm.GLobalVar as key in STL tables
+/* \brief Allow tvm.Var and tvm.GlobalVar as keys in STL tables
  *
  * For most IR expressions, it would be ambiguous whether the
  * expression should follow reference equality or structural equality.
@@ -781,11 +677,23 @@ TVM_FFI_INLINE PrimExpr TypeTraits<PrimExpr>::ConvertFallbackValue(double value)
  * tables.
  *
  * Providing `std::hash` and `std::equal_to` specializations for
- * `tvm::GlobalVar` allows it to be used as a key in STL tables.  For
+ * `tvm::Var` and `tvm::GlobalVar` allows them to be used as keys in STL tables.  For
  * other IR expressions, the user must specify the type of equality
  * used (e.g. `std::unordered_set<T, StructuralHash, StructuralEqual>`
  * or `std::unordered_set<T, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>`).
  */
+template <>
+struct std::hash<tvm::Var> {
+  std::size_t operator()(const tvm::Var& var) const { return tvm::ffi::ObjectPtrHash()(var); }
+};
+
+template <>
+struct std::equal_to<tvm::Var> {
+  bool operator()(const tvm::Var& var_a, const tvm::Var& var_b) const {
+    return tvm::ffi::ObjectPtrEqual()(var_a, var_b);
+  }
+};
+
 template <>
 struct std::hash<tvm::GlobalVar> {
   std::size_t operator()(const tvm::GlobalVar& var) const { return tvm::ffi::ObjectPtrHash()(var); }

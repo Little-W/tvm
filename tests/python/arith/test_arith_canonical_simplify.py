@@ -14,7 +14,9 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# ruff: noqa: E731, F841
+# ruff: noqa: F841
+import tvm_ffi
+
 import tvm
 import tvm.testing
 from tvm import te, tirx
@@ -38,7 +40,7 @@ class CanonicalChecker:
     def verify(self, data, expected):
         res = self.analyzer.canonical_simplify(data)
         expected = self._convert(expected)
-        assert tvm.ir.structural_equal(res, expected), (
+        assert tvm_ffi.structural_equal(res, expected), (
             f"\ndata={data}\nres={res}\nexpected={expected}"
         )
 
@@ -106,6 +108,16 @@ def test_split_index_simplify():
     ck.verify(fld(flm(x, 2), 8), 0)
     ck.verify(fld(flm(x, 2), 7), 0)
     ck.verify(fld(fld(flm(x, 16), 2) * 2, 6), fld(flm(x, 16), 6))
+
+    # floordiv(floormod(sum, m*n), n) => floormod(floordiv(sum, n), m)
+    # when sum has parts divisible by n
+    d_tile = te.var("d_tile")
+    i = te.var("i")
+    v = te.var("v")
+    ck.analyzer.update(d_tile, tvm.arith.ConstIntBound(0, 7), True)
+    ck.analyzer.update(i, tvm.arith.ConstIntBound(0, 1), True)
+    ck.analyzer.update(v, tvm.arith.ConstIntBound(0, 7), True)
+    ck.verify(fld(flm(d_tile * 16 + i * 8 + v, 64), 8), flm(d_tile * 2 + i, 8))
 
     # cannot simplify mixed case, unless we canonicalize into one mode.
     ck.verify(tdiv(x, 6) * 2 + tmod(fld(x, 3), 2), tdiv(x, 6) * 2 + tmod(fld(x, 3), 2))
@@ -180,90 +192,6 @@ def test_canonical_mixed():
     fld = tvm.tirx.floordiv
     ck.verify(fld(x, (z * z)) - fld(x, (z * z)), 0)
     ck.verify(fld(x, (z + z)) - fld(x, (z + z)), 0)
-
-
-def test_reduce_combiner_simplify():
-    ck = CanonicalChecker()
-    dummy = tvm.tirx.Var("dummy", "int32")
-    comm_reducer = te.comm_reducer
-    prod = comm_reducer(lambda x, y: x * y, lambda t0: tvm.tirx.const(1, t0))
-
-    sum_or_prod = comm_reducer(
-        lambda x, y: tvm.tirx.Select(dummy < 0, x + y, x * y),
-        lambda t0: tvm.tirx.Select(dummy < 0, tvm.tirx.const(0, t0), tvm.tirx.const(1, t0)),
-    )
-    sum_and_prod = comm_reducer(
-        lambda x, y: (x[0] + y[0], x[1] * y[1]),
-        lambda t0, t1: (tvm.tirx.const(0, t0), tvm.tirx.const(5, t1) - tvm.tirx.const(4, t1)),
-    )
-    some_reducer1 = comm_reducer(
-        lambda x, y: (
-            x[0] + y[0],
-            x[0] + y[0] + x[1] + y[1],
-            x[0] * y[2] + y[0] * x[2],
-            x[1] + y[2],
-            4.0,
-        ),
-        lambda t0, t1, t2, t3, t4: (
-            tvm.tirx.const(0, t0),
-            tvm.tirx.const(1, t1),
-            tvm.tirx.const(2, t2),
-            tvm.tirx.const(3, t3),
-            tvm.tirx.const(4, t4),
-        ),
-    )
-
-    k = te.reduce_axis((0, 10), name="k")
-    A = te.placeholder((10,), name="A")
-    # Test that SimplifyCombiner makes use of vranges
-    ck.analyzer.update(dummy, tvm.arith.ConstIntBound(-10, -4))
-    ck.verify(sum_or_prod(A[k], k), te.sum(A[k], k))
-    ck.verify(sum_or_prod(A[k], k, init=1), te.sum(A[k], k, init=1))
-    ck.analyzer.update(dummy, tvm.arith.ConstIntBound(5, 9), True)
-    ck.verify(sum_or_prod(A[k], k), prod(A[k], k))
-    ck.verify(sum_or_prod(A[k], k, init=1), prod(A[k], k, init=1))
-    ck.analyzer.update(dummy, tvm.arith.ConstIntBound(-10, 100), True)
-    ck.verify(sum_and_prod((A[k], A[10 - k]), k)[0], te.sum(A[k], k))
-    ck.verify(sum_and_prod((A[k], A[10 - k]), k)[1], prod(A[10 - k], k))
-
-    reference_simplified_sources = [
-        [A[0]],
-        [A[0], A[1]],
-        [A[0], A[2]],
-        [A[0], A[1], A[2], A[3]],
-        [A[4]],
-    ]
-    for j in range(5):
-        # Here we use the j-th component of the result, so only it and the components it
-        # depends on are left.
-        simplified = ck.analyzer.canonical_simplify(
-            some_reducer1((A[0], A[1], A[2], A[3], A[4]), k)[j]
-        )
-
-        # Check that the remaining components are the expected ones.
-        for lhs, rhs in zip(simplified.source, reference_simplified_sources[j]):
-            tvm.ir.assert_structural_equal(lhs, rhs)
-
-    # Test that components with side effects are not removed
-    dummy = tvm.ir.GlobalVar("dummy")
-    side_effect = lambda *xs: tvm.tirx.Call("int32", dummy, xs)
-    ck.verify(
-        sum_and_prod((A[k], side_effect(A[10 - k])), k)[0],
-        sum_and_prod((A[k], side_effect(A[10 - k])), k)[0],
-    )
-    ck.verify(sum_and_prod((side_effect(A[k]), A[10 - k]), k)[0], te.sum(side_effect(A[k]), k))
-
-
-def test_reduce_simplify():
-    ck = CanonicalChecker()
-    k = te.reduce_axis((0, 10), name="k")
-    j = te.reduce_axis((-5, 3), name="j")
-    A = te.placeholder((10,), name="A")
-    ck.verify(te.sum(tvm.tirx.Select(k + j < 12, k + j, 0), [k, j]), te.sum(k + j, [k, j]))
-    ck.verify(te.sum(A[3], []), A[3])
-    ck.verify(te.sum(A[3], [], where=k > 12, init=1.0), tvm.tirx.const(1.0, dtype="float32"))
-    # The rule below is not typical, removed for now
-    ck.verify(te.sum(tvm.tirx.div(k, 10), k), te.sum(tvm.tirx.const(0, "int32"), k))
 
 
 def test_simplify_if_then_else():
@@ -450,7 +378,7 @@ def test_simplify_le():
 
     ck.verify(x * 8 + y + z < 16, x * 8 + y + z < 16)
 
-    n = tvm.tirx.SizeVar("n", "int32")
+    n = tvm.tirx.Var("n", "int32")
     ck.verify(x * 8 + y < n, x * 8 + y < n)
 
     # Case 2. Simplify the extra expr
@@ -476,6 +404,50 @@ def test_simplify_le():
     x, y, z = tvm.tirx.Var("x", "int32"), tvm.tirx.Var("y", "int32"), tvm.tirx.Var("z", "int32")
     ck.analyzer.bind(y, tvm.ir.Range(0, 1024))
     ck.verify(x * 1024 + y < z * 7168, x - z * 7 < 0)
+
+
+def test_simplify_le_negative_scale_extra():
+    """Regression: Case 2 of the LT-with-divisible-coeffs rewrite must not
+    fire when the leftover split term has a negative scale.
+
+    The rewrite ``S + xn < 0  ⇔  S/d + xn // d < 0`` is only sound when
+    the leftover ``xn`` has scale ``+1``. With scale ``-1`` the equivalence
+    becomes ``≤`` rather than ``<`` and the rewrite silently strengthens
+    the predicate. The original bug surfaced as ``row > col`` masks of
+    ``.16x*b`` tcgen05 readbacks collapsing to plain ``warp_id > k``
+    comparisons (lower-triangle writes were silently dropped on the
+    boundary warp).
+    """
+    ck = CanonicalChecker()
+    tx = tvm.tirx.Var("tx", "int32")
+    warp = tvm.tirx.Var("warp", "int32")
+    ck.analyzer.bind(tx, tvm.ir.Range(0, 128))
+    ck.analyzer.bind(warp, tvm.ir.Range(0, 4))
+
+    # Same-source joint projection: the comparison genuinely depends on tx
+    # at warp == 0 (e.g. tx == 4 ⇒ 0 < 1 = True; tx == 1 ⇒ 2 < 0 = False),
+    # so the simplifier must keep both sides.  Pre-fix this folded to
+    # ``0 < warp`` and dropped every True case in warp 0.
+    expr = (tx % 4) * 2 < warp * 16 + (tx % 32) // 4
+    ck.verify(expr, expr)
+
+    # The simpler ``scale = -1`` with ``lower_factor = 1`` shape.  Pre-fix
+    # this folded to ``False`` (drops all warp >= 1 cases where the rhs
+    # actually exceeds 8*warp).
+    expr = warp * 8 < (tx % 32)
+    ck.verify(expr, expr)
+
+    # The corresponding ``scale = +1`` Case 2 path (the rewrite this guards)
+    # must still optimize — verifies we did not over-restrict.
+    x1 = tvm.tirx.Var("x1", "int32")
+    y1 = tvm.tirx.Var("y1", "int32")
+    ck.verify(x1 * 64 + (y1 % 64) < 120, x1 * 8 + (y1 % 64) // 8 < 15)
+
+    # The truly-always-true comparison that arises from the same kernel
+    # (``r = 2 / va = 1`` in the tcgen05.ld.16x256b readback) must still
+    # fold to True so the masked store can be elided.
+    expr_true = (tx % 4) * 2 < warp * 16 + (tx % 32) // 4 + 8
+    ck.verify(expr_true, tvm.tirx.const(True, "bool"))
 
 
 if __name__ == "__main__":

@@ -42,6 +42,7 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 
 using support::NDIntSet;
@@ -49,15 +50,16 @@ using support::NDIntSet;
 /*! \brief a more constrained bound estimate for n-dimentional int set */
 NDIntSet NDIntSetEval(Region region, PrimExpr predicate,
                       const std::unordered_map<const VarNode*, arith::IntSet>& dom_map,
-                      arith::Analyzer* analyzer) {
+                      arith::AnalyzerObj* analyzer) {
   std::unordered_map<Var, Range, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> var_dom;
   for (const auto& it : dom_map) {
     var_dom[ffi::GetRef<Var>(it.first)] = it.second.CoverRange(Range::FromMinExtent(0, 0));
   }
+  arith::Analyzer analyzer_ref = ffi::GetRef<arith::Analyzer>(analyzer);
   ffi::Optional<ffi::Array<arith::IntSet>> eval_res =
-      arith::EstimateRegionUpperBound(region, var_dom, predicate, analyzer);
+      arith::EstimateRegionUpperBound(region, var_dom, predicate, analyzer_ref);
 
-  if (eval_res.defined()) {
+  if (eval_res.has_value()) {
     return NDIntSet(eval_res.value().begin(), eval_res.value().end());
   }
   return support::NDIntSetEval(support::NDIntSetFromRegion(region), dom_map);
@@ -69,38 +71,39 @@ NDIntSet NDIntSetEval(Region region, PrimExpr predicate,
 class Var2BufferCollector : public StmtExprVisitor {
  public:
   /*! \brief Map the buffer var to all aliased buffers. */
-  std::unordered_map<Var, std::unordered_set<Buffer, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>>
+  std::unordered_map<Var, std::unordered_set<BufferVar, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>>
       var2buffer_;
 
  private:
   void VisitStmt_(const BufferStoreNode* op) final {
-    var2buffer_[op->buffer->data].insert(op->buffer);
+    var2buffer_[op->buffer.var()].insert(op->buffer);
     StmtExprVisitor::VisitStmt_(op);
   }
 
-  void VisitExpr_(const BufferLoadNode* op) final {
-    var2buffer_[op->buffer->data].insert(op->buffer);
+  void VisitExpr_(const TensorLoadNode* op) final {
+    BufferVar buffer = op->source.as_or_throw<tvm::tirx::BufferVar>();
+    var2buffer_[buffer.var()].insert(buffer);
     StmtExprVisitor::VisitExpr_(op);
   }
 
   void VisitStmt_(const SBlockNode* op) final {
-    for (const Buffer& buffer : op->alloc_buffers) {
-      var2buffer_[buffer->data].insert(buffer);
+    for (const BufferVar& buffer : op->alloc_buffers) {
+      var2buffer_[buffer.var()].insert(buffer);
     }
     for (const MatchBufferRegion& region : op->match_buffers) {
-      var2buffer_[region->buffer->data].insert(region->buffer);
-      var2buffer_[region->source->buffer->data].insert(region->source->buffer);
+      var2buffer_[region->buffer.var()].insert(region->buffer);
+      var2buffer_[region->source->buffer.var()].insert(region->source->buffer);
     }
     StmtExprVisitor::VisitStmt_(op);
   }
 
   void VisitStmt_(const DeclBufferNode* op) final {
-    var2buffer_[op->buffer->data].insert(op->buffer);
+    var2buffer_[op->buffer.var()].insert(op->buffer);
     StmtExprVisitor::VisitStmt_(op);
   }
 
   void VisitStmt_(const AllocBufferNode* op) final {
-    var2buffer_[op->buffer->data].insert(op->buffer);
+    var2buffer_[op->buffer.var()].insert(op->buffer);
     StmtExprVisitor::VisitStmt_(op);
   }
 };
@@ -111,7 +114,7 @@ class Var2BufferCollector : public StmtExprVisitor {
  */
 class BufferAccessRegionCollector : public StmtExprVisitor {
  public:
-  static std::unordered_map<Buffer, Region, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> Collect(
+  static std::unordered_map<BufferVar, Region, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> Collect(
       const PrimFunc& f, bool collect_inbound) {
     BufferAccessRegionCollector region_collector(collect_inbound);
 
@@ -128,13 +131,15 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
   }
 
  private:
+  using StmtExprVisitor::VisitBufferDef;
+
   struct BufferAccessInfo {
     /*! \brief The buffer. */
-    Buffer buffer;
+    BufferVar buffer;
     /*! \brief The buffer access region, which can be updated during visiting. */
     NDIntSet accessed_region;
 
-    explicit BufferAccessInfo(const Buffer& buffer, const NDIntSet& region)
+    explicit BufferAccessInfo(const BufferVar& buffer, const NDIntSet& region)
         : buffer(buffer), accessed_region(region) {}
   };
 
@@ -147,12 +152,13 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
     VisitExpr(op->value);
   }
 
-  void VisitExpr_(const BufferLoadNode* op) final {
-    auto explicit_it = explicit_access_annotations_.find(op->buffer);
+  void VisitExpr_(const TensorLoadNode* op) final {
+    BufferVar buffer = op->source.as_or_throw<tvm::tirx::BufferVar>();
+    auto explicit_it = explicit_access_annotations_.find(buffer);
     if (explicit_it != explicit_access_annotations_.end()) {
       VisitBufferAccess(explicit_it->second);
     } else {
-      VisitBufferAccess(BufferRegion::FromPoint(op->buffer, op->indices));
+      VisitBufferAccess(BufferRegion::FromPoint(buffer, op->indices));
     }
     StmtExprVisitor::VisitExpr_(op);
   }
@@ -166,7 +172,7 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
                                  op->thread_binding.value()->thread_tag)
                        : IterVar(Range(), op->loop_var, IterVarType::kDataPar);
     ancestor_iters_.push_back(iter);
-    dom_analyzer_.Bind(op->loop_var, loop_range);
+    dom_analyzer_->Bind(op->loop_var, loop_range);
     dom_map_.emplace(op->loop_var.get(), arith::IntSet::FromRange(loop_range));
     size_t n_pending_before = pending_flat_alloc_buffers_.size();
     StmtExprVisitor::VisitStmt_(op);
@@ -178,20 +184,20 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
 
   void VisitStmt_(const BindNode* op) final {
     StmtExprVisitor::VisitExpr(op->value);
-    if (arith::IsIndexType(op->value->dtype)) {
-      dom_analyzer_.Bind(op->var, op->value);
-      dom_map_.emplace(op->var.get(), arith::IntSet::SinglePoint(op->value));
+    if (auto value = op->value.as<PrimExpr>(); value && arith::IsIndexTypedExpr(value.value())) {
+      dom_analyzer_->Bind(op->var, value.value());
+      dom_map_.emplace(op->var.get(), arith::IntSet::SinglePoint(value.value()));
     }
   }
 
   void VisitExpr_(const LetNode* op) final {
     StmtExprVisitor::VisitExpr(op->value);
-    if (arith::IsIndexType(op->value->dtype)) {
-      dom_analyzer_.Bind(op->var, op->value);
+    if (arith::IsIndexTypedExpr(op->value)) {
+      dom_analyzer_->Bind(op->var, op->value);
       dom_map_.emplace(op->var.get(), arith::IntSet::SinglePoint(op->value));
     }
     StmtExprVisitor::VisitExpr(op->body);
-    if (arith::IsIndexType(op->value->dtype)) {
+    if (arith::IsIndexTypedExpr(op->value)) {
       dom_map_.erase(op->var.get());
     }
   }
@@ -214,20 +220,21 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
   }
 
   void VisitExpr_(const CallNode* op) final {
-    if (op->op.same_as(builtin::if_then_else())) {
+    if (op->op.same_as(prim::builtin::if_then_else())) {
+      PrimExpr condition = op->args[0].as_or_throw<PrimExpr>();
+      PrimExpr then_value = op->args[1].as_or_throw<PrimExpr>();
+      PrimExpr else_value = op->args[2].as_or_throw<PrimExpr>();
       // Visit condition
-      StmtExprVisitor::VisitExpr(op->args[0]);
+      StmtExprVisitor::VisitExpr(condition);
       {
         // Visit then branch
-        With<ConditionalBoundsContext> ctx(op->args[0], &dom_map_, &hint_map_,
-                                           &pending_conditions_);
-        StmtExprVisitor::VisitExpr(op->args[1]);
+        With<ConditionalBoundsContext> ctx(condition, &dom_map_, &hint_map_, &pending_conditions_);
+        StmtExprVisitor::VisitExpr(then_value);
       }
       {
         // Visit else branch
-        With<ConditionalBoundsContext> ctx(!op->args[0], &dom_map_, &hint_map_,
-                                           &pending_conditions_);
-        StmtExprVisitor::VisitExpr(op->args[2]);
+        With<ConditionalBoundsContext> ctx(!condition, &dom_map_, &hint_map_, &pending_conditions_);
+        StmtExprVisitor::VisitExpr(else_value);
       }
       return;
     }
@@ -236,10 +243,11 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
 
   void VisitStmt_(const SBlockNode* op) final {
     // Step 0. Check there is no init part and block is opaque
-    TVM_FFI_ICHECK(!op->init.defined());
+    TVM_FFI_ICHECK(!op->init.has_value());
     TVM_FFI_ICHECK_EQ(op->iter_vars.size(), 0) << "CompactBufferRegion only works on opaque blocks";
     // Step 1. Record and update current read/write region annotations
-    std::unordered_map<Buffer, std::vector<BufferRegion>, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+    std::unordered_map<BufferVar, std::vector<BufferRegion>, ffi::ObjectPtrHash,
+                       ffi::ObjectPtrEqual>
         cur_access_annotations;
     for (const BufferRegion& region : op->reads) {
       cur_access_annotations[region->buffer].push_back(region);
@@ -256,9 +264,9 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
     auto record_explicit_region = [&](const ffi::String& attr_key, BufferIndexType index_type) {
       auto it = op->annotations.find(attr_key);
       if (it != op->annotations.end()) {
-        ffi::Array<Integer> buffer_indices = Downcast<ffi::Array<Integer>>((*it).second);
-        for (const auto& index : buffer_indices) {
-          int buffer_index = index->value;
+        ffi::Array<int64_t> buffer_indices = (*it).second.as_or_throw<ffi::Array<int64_t>>();
+        for (int64_t index : buffer_indices) {
+          int buffer_index = static_cast<int>(index);
           if (buffer_index >= 0 && buffer_index < static_cast<int>(op->reads.size())) {
             const BufferRegion& explicit_region = index_type == BufferIndexType::kRead
                                                       ? op->reads[buffer_index]
@@ -273,8 +281,8 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
     record_explicit_region(s_tir::attr::explicit_write_region, BufferIndexType::kWrite);
 
     // Step 3. Record relax position of ancestor_loops_
-    for (const Buffer& buffer : op->alloc_buffers) {
-      VisitBufferDef(buffer->data);
+    for (const BufferVar& buffer : op->alloc_buffers) {
+      VisitBufferDef(buffer.var());
     }
     // Step 4. Visit match buffers
     for (const MatchBufferRegion& region : op->match_buffers) {
@@ -294,8 +302,8 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
     // Step 7. Clear explicit access annotations
     explicit_access_annotations_.clear();
     // Step 8. Update buffer_access_region_ from relaxed_accesses_ for inner buffers.
-    for (const Buffer& buffer : op->alloc_buffers) {
-      TVM_FFI_ICHECK_EQ(var2buffer_[buffer->data].size(), 1)
+    for (const BufferVar& buffer : op->alloc_buffers) {
+      TVM_FFI_ICHECK_EQ(var2buffer_[buffer.var()].size(), 1)
           << "Block allocation buffer shoud not be alised";
       SimplifyAndNarrowBufferRegionFromNDIntSet(buffer);
     }
@@ -308,20 +316,20 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
 
   void VisitStmt_(const AllocBufferNode* op) final {
     // AllocBuffer is flat: register the buffer def and track for post-scope compaction.
-    VisitBufferDef(op->buffer->data);
+    VisitBufferDef(op->buffer.var());
     pending_flat_alloc_buffers_.push_back(op->buffer);
     return StmtExprVisitor::VisitStmt_(op);
   }
 
   void VisitStmt_(const AttrStmtNode* op) final {
     if (op->attr_key == tirx::attr::thread_extent || op->attr_key == s_tir::attr::virtual_thread) {
-      IterVar iter = Downcast<IterVar>(op->node);
+      IterVar iter = op->node.as_or_throw<IterVar>();
       ancestor_iters_.push_back(iter);
       Range dom = iter->dom;
       if (!dom.defined()) {  // dom is empty for legacy te schedule
-        dom = Range::FromMinExtent(make_zero(op->value->dtype), op->value);
+        dom = Range::FromMinExtent(IntImm(op->value.ty(), 0), op->value);
       }
-      dom_analyzer_.Bind(iter->var, dom);
+      dom_analyzer_->Bind(iter->var, dom);
       dom_map_.emplace(iter->var.get(), arith::IntSet::FromRange(dom));
       size_t n_pending_before = pending_flat_alloc_buffers_.size();
       StmtExprVisitor::VisitStmt_(op);
@@ -343,8 +351,8 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
   }
 
   void VisitBufferAccess(const BufferRegion& buffer_region) {
-    const Buffer& buffer = buffer_region->buffer;
-    auto it = buffer_scope_depth_.find(buffer->data);
+    const BufferVar& buffer = buffer_region->buffer;
+    auto it = buffer_scope_depth_.find(buffer.var());
     if (it != buffer_scope_depth_.end()) {
       size_t n_ancestor_loops = it->second;
       // Step 1. Stop ancestor loop vars out of the allocation block from
@@ -358,22 +366,23 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
         }
         auto dom_it = dom_map_.find(v);
         TVM_FFI_ICHECK(dom_it != dom_map_.end())
-            << "Could not find domain for loop variable " << v->name_hint;
+            << "Could not find domain for loop variable " << v->name;
         non_relaxed[i] = dom_it->second;
         dom_map_.erase(dom_it);
       }
       // Step 2. Relax the access region
       auto normalize_pred = [](const PrimExpr& pred) {
-        if (pred->dtype.is_bool()) return pred;
-        return pred != make_zero(pred->dtype);
+        PrimType pred_ty = pred.ty();
+        if (pred_ty.MatchesCode(DLDataTypeCode::kDLBool)) return pred;
+        return pred != IntImm(pred.ty(), 0);
       };
-      PrimExpr predicate = dom_analyzer_.Simplify(
-          std::accumulate(pending_conditions_.begin(), pending_conditions_.end(), const_true(),
-                          [normalize_pred](const PrimExpr& x, const PrimExpr& y) {
-                            return normalize_pred(x) && normalize_pred(y);
-                          }));
+      PrimExpr predicate = dom_analyzer_->Simplify(std::accumulate(
+          pending_conditions_.begin(), pending_conditions_.end(), PrimExpr(IntImm::Bool(true)),
+          [normalize_pred](const PrimExpr& x, const PrimExpr& y) {
+            return normalize_pred(x) && normalize_pred(y);
+          }));
       NDIntSet nd_int_set =
-          NDIntSetEval(buffer_region->region, predicate, dom_map_, &dom_analyzer_);
+          NDIntSetEval(buffer_region->region, predicate, dom_map_, dom_analyzer_.get());
 
       // Step 3. Restore the non-relaxed ancestor loops domain
       for (size_t i = 0; i < n_ancestor_loops; ++i) {
@@ -395,7 +404,7 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
     if (it == var2buffer_.end()) {
       return;
     }
-    for (const Buffer& buffer : it->second) {
+    for (const BufferVar& buffer : it->second) {
       auto annotation_it = access_annotations_.find(buffer);
       if (annotation_it != access_annotations_.end()) {
         // opaque buffer has explicit accessed region annotations
@@ -423,7 +432,7 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
    * Update the `relaxed_accesses_` dict. If `collect_inbound_` is true,
    * the result region would never exceed the original buffer shape.
    */
-  void SimplifyAndNarrowBufferRegionFromNDIntSet(const Buffer& buffer) {
+  void SimplifyAndNarrowBufferRegionFromNDIntSet(const BufferVar& buffer) {
     auto it = relaxed_accesses_.find(buffer);
     TVM_FFI_ICHECK(it != relaxed_accesses_.end())
         << buffer << " is allocated but not accessed within block scope";
@@ -436,20 +445,20 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
     for (size_t i = 0; i < nd_int_set.size(); ++i) {
       const arith::IntSet& int_set = nd_int_set[i];
       Range original =
-          Range(/*begin=*/make_zero(original_shape[i]->dtype), /*end=*/original_shape[i]);
+          Range(/*begin=*/IntImm(original_shape[i].ty(), 0), /*end=*/original_shape[i]);
       Range range = int_set.CoverRange(original);
       PrimExpr min, extent;
       if (collect_inbound_) {
-        min = dom_analyzer_.Simplify(tvm::max(0, range->min));
+        min = dom_analyzer_->Simplify(tvm::max(0, range->min));
         extent = range->extent;
         // Apply stronger symbolic proof to help us remove symbolic min here.
-        if (!dom_analyzer_.CanProveLessEqualThanSymbolicShapeValue(extent, original_shape[i])) {
+        if (!dom_analyzer_->CanProveLessEqualThanSymbolicShapeValue(extent, original_shape[i])) {
           extent = tvm::min(original_shape[i], range->extent);
         }
-        extent = dom_analyzer_.Simplify(extent);
+        extent = dom_analyzer_->Simplify(extent);
       } else {
-        min = dom_analyzer_.Simplify(range->min);
-        extent = dom_analyzer_.Simplify(range->extent);
+        min = dom_analyzer_->Simplify(range->min);
+        extent = dom_analyzer_->Simplify(range->extent);
       }
 
       // We check the buffer extent is pure and not loop dependent, since loop dependent
@@ -465,9 +474,9 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
       };
       if (UsesVar(extent, is_loop_var)) {
         // try estimate a constant upperbound on region's extent
-        int64_t upperbound = dom_analyzer_.const_int_bound(extent)->max_value;
+        int64_t upperbound = dom_analyzer_->const_int_bound(extent)->max_value;
         if (upperbound != arith::ConstIntBound::kPosInf) {
-          extent = make_const(extent->dtype, upperbound);
+          extent = IntImm(extent.ty(), upperbound);
         } else {
           result_region.Set(i, original);
           continue;
@@ -483,7 +492,7 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
    */
   void CompactPendingFlatAllocBuffers(size_t n_before = 0) {
     for (size_t i = n_before; i < pending_flat_alloc_buffers_.size(); ++i) {
-      const Buffer& buf = pending_flat_alloc_buffers_[i];
+      const BufferVar& buf = pending_flat_alloc_buffers_[i];
       auto it = relaxed_accesses_.find(buf);
       if (it != relaxed_accesses_.end()) {
         SimplifyAndNarrowBufferRegionFromNDIntSet(buf);
@@ -496,7 +505,7 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
   /*! \brief Only collect accessed region within original buffer shape bound. */
   bool collect_inbound_{true};
   /*! \brief Pending flat AllocBuffer nodes to compact when leaving scope. */
-  std::vector<Buffer> pending_flat_alloc_buffers_;
+  std::vector<BufferVar> pending_flat_alloc_buffers_;
 
   /*! \brief The iteration scopes from the current node up to the root. */
   std::vector<IterVar> ancestor_iters_;
@@ -509,7 +518,7 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
   std::unordered_map<Var, size_t> buffer_scope_depth_;
 
   /*! \brief Map the buffer var to all aliased buffers. */
-  std::unordered_map<Var, std::unordered_set<Buffer, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>>
+  std::unordered_map<Var, std::unordered_set<BufferVar, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>>
       var2buffer_;
 
   /*! \brief The map from loop vars to their iter range. */
@@ -520,21 +529,23 @@ class BufferAccessRegionCollector : public StmtExprVisitor {
   std::vector<PrimExpr> pending_conditions_;
   /*! \brief The analyzer aware of loop domains. */
   arith::Analyzer dom_analyzer_;
-  /*! \brief The map from Buffer to it's relaxed access set. */
-  std::unordered_map<Buffer, NDIntSet, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> relaxed_accesses_;
+  /*! \brief The map from BufferVar to it's relaxed access set. */
+  std::unordered_map<BufferVar, NDIntSet, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+      relaxed_accesses_;
 
   /*!
-   * \brief The map from Buffer to it entire access region, used for returning.
+   * \brief The map from BufferVar to it entire access region, used for returning.
    * The entire access region should get updated on the buffer's define point
    * and we sanity check that every buffer is defined only once.
    */
-  std::unordered_map<Buffer, Region, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> buffer_access_region_;
+  std::unordered_map<BufferVar, Region, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+      buffer_access_region_;
 
-  /*! \brief The map from Buffer to it's access regions annotated by current block. */
-  std::unordered_map<Buffer, std::vector<BufferRegion>, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+  /*! \brief The map from BufferVar to it's access regions annotated by current block. */
+  std::unordered_map<BufferVar, std::vector<BufferRegion>, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       access_annotations_;
-  /*! \brief The map from Buffer to its explicit access region annotated by the block. */
-  std::unordered_map<Buffer, BufferRegion, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+  /*! \brief The map from BufferVar to its explicit access region annotated by the block. */
+  std::unordered_map<BufferVar, BufferRegion, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       explicit_access_annotations_;
 };
 
@@ -555,7 +566,7 @@ struct BufferAllocInfo {
    * \brief The reallocated buffer with minimal size.
    * \note The value if std::nullopt if the buffer do not need reallocate (e.g parameter buffer).
    */
-  Buffer new_buffer;
+  BufferVar new_buffer;
 };
 
 /*! \brief Reallocate the buffers with minimal region. */
@@ -565,53 +576,49 @@ class BufferCompactor : public StmtExprMutator {
       : buffer_info_(std::move(buffer_info)) {}
 
   Stmt VisitStmt_(const BufferStoreNode* _op) final {
-    BufferStore store = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(_op));
+    BufferStore store = StmtExprMutator::VisitStmt_(_op).as_or_throw<BufferStore>();
     BufferStoreNode* op = store.CopyOnWrite();
-    RewriteBufferAccess(&op->buffer, &op->indices);
+    RewriteBufferAccess(_op->buffer, &op->buffer, &op->indices);
     return store;
   }
 
-  PrimExpr VisitExpr_(const BufferLoadNode* _op) final {
-    BufferLoad load = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(_op));
-    BufferLoadNode* op = load.CopyOnWrite();
-    RewriteBufferAccess(&op->buffer, &op->indices);
-    return load;
+  Expr VisitExpr_(const TensorLoadNode* _op) final {
+    TensorLoad load = StmtExprMutator::VisitExpr_(_op).as_or_throw<TensorLoad>();
+    BufferVar original_buffer = _op->source.as_or_throw<tvm::tirx::BufferVar>();
+    BufferVar buffer = load->source.as_or_throw<tvm::tirx::BufferVar>();
+    ffi::Array<PrimExpr> indices = load->indices;
+    RewriteBufferAccess(original_buffer, &buffer, &indices);
+    return BufferLoad(buffer, indices, load->span);
   }
 
   Stmt VisitStmt_(const SBlockNode* op) final {
     // Step 0. Check there is no Init part.
-    TVM_FFI_ICHECK(!op->init.defined());
-    // Step 1. Reallocate and rewrite alloc_buffers, also update BufferAllocInfo.
-    ffi::Array<Buffer> alloc_buffers =
-        op->alloc_buffers.Map([this](const Buffer& buf) { return RewriteAllocBuffer(buf); });
-    // Step 2. Recursively rewrite BufferLoad/BufferStore.
-    SBlock block = Downcast<SBlock>(StmtExprMutator::VisitStmt_(op));
-    // Step 3. Update block signature.
+    TVM_FFI_ICHECK(!op->init.has_value());
+    // Rewrite the signature while its buffer identities still match buffer_info_.
+    SBlock block = ffi::GetRef<SBlock>(op);
     SBlockNode* n = block.CopyOnWrite();
     RewriteBufferRegions(&n->reads);
     RewriteBufferRegions(&n->writes);
     RewriteMatchBuffers(&n->match_buffers);
-    n->alloc_buffers = std::move(alloc_buffers);
-    return block;
+    n->alloc_buffers =
+        op->alloc_buffers.Map([this](const BufferVar& buf) { return RewriteAllocBuffer(buf); });
+    // Recursively rewrite the body after installing the allocation remaps.
+    return StmtExprMutator::VisitStmt_(block.get());
   }
 
   Stmt VisitStmt_(const DeclBufferNode* op) final {
-    Buffer new_buffer = RewriteAllocBuffer(op->buffer);
-    if (new_buffer.same_as(op->buffer)) {
-      return ffi::GetRef<Stmt>(op);
-    }
-    auto n = CopyOnWrite(op);
-    n->buffer = std::move(new_buffer);
-    return DeclBuffer(n);
+    RewriteAllocBuffer(op->buffer);
+    return StmtExprMutator::VisitStmt_(op);
   }
 
   Stmt VisitStmt_(const AllocBufferNode* op) final {
-    AllocBuffer alloc_buf = Downcast<AllocBuffer>(StmtExprMutator::VisitStmt_(op));
-    auto it = buffer_info_.find(alloc_buf->buffer->data);
+    RewriteAllocBuffer(op->buffer);
+    AllocBuffer alloc_buf = StmtExprMutator::VisitStmt_(op).as_or_throw<AllocBuffer>();
+    auto it = buffer_info_.find(op->buffer.var());
     if (it == buffer_info_.end()) {
       return alloc_buf;
     }
-    const Buffer& new_buffer = it->second.new_buffer;
+    const BufferVar& new_buffer = it->second.new_buffer;
     if (op->buffer->dtype != new_buffer->dtype) {
       return alloc_buf;
     }
@@ -619,16 +626,21 @@ class BufferCompactor : public StmtExprMutator {
     return alloc_buf;
   }
 
-  Buffer RewriteAllocBuffer(const Buffer& buffer) {
-    auto it = buffer_info_.find(buffer->data);
+  BufferVar RewriteAllocBuffer(const BufferVar& buffer) {
+    auto it = buffer_info_.find(buffer.var());
     if (it != buffer_info_.end()) {
-      return it->second.new_buffer;
+      const BufferVar& new_buffer = it->second.new_buffer;
+      if (!new_buffer.same_as(buffer)) {
+        buffer_remap_.Set(buffer, new_buffer);
+      }
+      return new_buffer;
     }
     return buffer;
   }
 
-  void RewriteBufferAccess(Buffer* buffer, ffi::Array<PrimExpr>* indices) const {
-    auto it = buffer_info_.find((*buffer)->data);
+  void RewriteBufferAccess(const BufferVar& original_buffer, BufferVar* buffer,
+                           ffi::Array<PrimExpr>* indices) const {
+    auto it = buffer_info_.find(original_buffer.var());
     if (it == buffer_info_.end()) {
       return;
     }
@@ -644,8 +656,8 @@ class BufferCompactor : public StmtExprMutator {
     *indices = std::move(new_indices);
   }
 
-  void RewriteBufferRegion(Buffer* buffer, Region* region) const {
-    auto it = buffer_info_.find((*buffer)->data);
+  void RewriteBufferRegion(BufferVar* buffer, Region* region) const {
+    auto it = buffer_info_.find((*buffer).var());
     if (it == buffer_info_.end()) {
       // Skip if the buffer is parameter
       return;
@@ -696,15 +708,15 @@ ffi::Array<PrimExpr> CalcStrides(const BufferAllocInfo& alloc_info,
   if (alloc_info.dim_aligns.size()) {
     TVM_FFI_ICHECK(alloc_info.dim_aligns.size() == shape.size());
     strides.resize(shape.size());
-    PrimExpr stride = make_const(shape[0].dtype(), 1);
+    PrimExpr stride = IntImm(shape[0].ty(), 1);
     for (size_t i = shape.size(); i != 0; --i) {
       size_t dim = i - 1;
       DimAlignInfo info = alloc_info.dim_aligns[dim];
       int align_factor = info.align_factor;
       int align_offset = info.align_offset;
       if (align_factor != 0) {
-        PrimExpr factor = make_const(stride.dtype(), align_factor);
-        PrimExpr offset = make_const(stride.dtype(), align_offset);
+        PrimExpr factor = IntImm(stride.ty(), align_factor);
+        PrimExpr offset = IntImm(stride.ty(), align_offset);
         stride = stride + indexmod(factor + offset - indexmod(stride, factor), factor);
       }
       strides[dim] = stride;
@@ -716,16 +728,16 @@ ffi::Array<PrimExpr> CalcStrides(const BufferAllocInfo& alloc_info,
 
 Stmt BufferCompactorCompact(
     const PrimFunc& f,
-    const std::unordered_map<Buffer, Region, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>& regions,
+    const std::unordered_map<BufferVar, Region, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>& regions,
     const std::unordered_map<Var, StorageAlignAnnotation>& storage_align) {
   // collect buffer allocation info for no-alias buffers
   std::unordered_map<Var, BufferAllocInfo> buffer_info;
   for (const auto& kv : regions) {
-    const Buffer& buffer = kv.first;
+    const BufferVar& buffer = kv.first;
     // set dim alignment info
     Region region = kv.second;
     BufferAllocInfo alloc_info;
-    auto it = storage_align.find(buffer->data);
+    auto it = storage_align.find(buffer.var());
     if (it != storage_align.end()) {
       std::vector<DimAlignInfo> dim_aligns(buffer->shape.size());
       for (const StorageAlignTuple& dim_align : (*it).second) {
@@ -740,12 +752,12 @@ Stmt BufferCompactorCompact(
     // prepare new buffer
     ffi::Array<PrimExpr> shape = region.Map([](const Range& range) { return range->extent; });
     ffi::Array<PrimExpr> strides = CalcStrides(alloc_info, shape);
-    ffi::ObjectPtr<BufferNode> n = ffi::make_object<BufferNode>(*buffer.get());
+    ffi::ObjectPtr<BufferTypeNode> n = CopyBufferType(buffer);
     n->shape = std::move(shape);
     n->strides = std::move(strides);
-    alloc_info.new_buffer = Buffer(std::move(n));
+    alloc_info.new_buffer = RebuildBufferVar(buffer, std::move(n));
     alloc_info.region = region;
-    buffer_info.emplace(buffer->data, std::move(alloc_info));
+    buffer_info.emplace(buffer.var(), std::move(alloc_info));
   }
   BufferCompactor compactor(std::move(buffer_info));
   Stmt stmt = compactor(f->body);

@@ -23,13 +23,16 @@
  */
 #ifndef TVM_S_TIR_RANDOM_ENGINE_H_
 #define TVM_S_TIR_RANDOM_ENGINE_H_
+
 #include <tvm/ffi/error.h>
+#include <tvm/ir/prim/expr.h>
 
 #include <cstdint>
 #include <random>
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 
 /*!
  * \brief This linear congruential engine is a drop-in replacement for std::minstd_rand. It strictly
@@ -61,7 +64,10 @@ class LinearCongruentialEngine {
    * \brief Get a device random state
    * \return The random state
    */
-  static TRandState DeviceRandom() { return (std::random_device()()) % modulus; }
+  static TRandState DeviceRandom() {
+    std::random_device rd;
+    return rd() % modulus;
+  }
 
   /*!
    * \brief Operator to move the random state to the next and return the new random state. According

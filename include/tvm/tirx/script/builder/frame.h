@@ -16,11 +16,12 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-#ifndef TVM_TIRX_SCRIPT_BUILDER_FRAME_H_
-#define TVM_TIRX_SCRIPT_BUILDER_FRAME_H_
+#ifndef TVM_SCRIPT_IR_BUILDER_TIR_FRAME_H_
+#define TVM_SCRIPT_IR_BUILDER_TIR_FRAME_H_
 
 #include <tvm/script/ir_builder/base.h>
 #include <tvm/script/ir_builder/ir/frame.h>
+#include <tvm/tirx/exec_scope.h>
 #include <tvm/tirx/stmt.h>
 
 #include <utility>
@@ -76,14 +77,21 @@ class PrimFuncFrameNode : public TIRFrameNode {
   bool is_private;
   /*! \brief The return type of the function. */
   ffi::Optional<Type> ret_type;
-  /*! \brief Maps some parameters to specific Buffer data structures. */
-  ffi::Map<tvm::tirx::Var, tvm::tirx::Buffer> buffer_map;
+  /*! \brief Maps some parameters to specific buffer data structures. */
+  ffi::Map<tvm::tirx::Var, tvm::tirx::BufferVar> buffer_map;
   /*! \brief Additional attributes storing the meta-data */
   ffi::Map<ffi::String, Any> attrs;
   /*! \brief The variable map bound to thread env. */
   ffi::Map<tvm::tirx::Var, tvm::tirx::IterVar> env_threads;
   /*! \brief The buffer allocated in root block. */
-  ffi::Array<tvm::tirx::Buffer> root_alloc_buffers;
+  ffi::Array<tvm::tirx::BufferVar> root_alloc_buffers;
+
+  // TIR utils
+  /*! \brief Whether this PrimFunc uses s_tir semantics (root SBlock wrap,
+   *  parser layout default = None). Default (false) = tirx semantics. */
+  bool s_tir;
+  /*! \brief Whether it is a persistent kernel. */
+  bool persistent;
 
   static void RegisterReflection() {
     namespace refl = tvm::ffi::reflection;
@@ -95,7 +103,9 @@ class PrimFuncFrameNode : public TIRFrameNode {
         .def_ro("buffer_map", &PrimFuncFrameNode::buffer_map)
         .def_ro("attrs", &PrimFuncFrameNode::attrs)
         .def_ro("env_threads", &PrimFuncFrameNode::env_threads)
-        .def_ro("root_alloc_buffers", &PrimFuncFrameNode::root_alloc_buffers);
+        .def_ro("root_alloc_buffers", &PrimFuncFrameNode::root_alloc_buffers)
+        .def_ro("s_tir", &PrimFuncFrameNode::s_tir)
+        .def_ro("persistent", &PrimFuncFrameNode::persistent);
   }
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("script.ir_builder.tirx.PrimFuncFrame", PrimFuncFrameNode,
                                     TIRFrameNode);
@@ -140,7 +150,7 @@ class SBlockFrameNode : public TIRFrameNode {
   /*! \brief The init statement of the bolck. */
   ffi::Optional<tvm::tirx::Stmt> init;
   /*! \brief The buffer allocated in the block. */
-  ffi::Array<tvm::tirx::Buffer> alloc_buffers;
+  ffi::Array<tvm::tirx::BufferVar> alloc_buffers;
   /*! \brief The match buffer regions. */
   ffi::Array<tvm::tirx::MatchBufferRegion> match_buffers;
   /*! \brief The annotation of the block. */
@@ -305,9 +315,9 @@ class AssertFrameNode : public TIRFrameNode {
   /*! \brief The PrimExpr to test. */
   PrimExpr condition;
   /*! \brief The error kind, e.g. "RuntimeError", "TypeError", "ValueError". */
-  tvm::tirx::StringImm error_kind;
+  tvm::prim::StringImm error_kind;
   /*! \brief Error message fragments, concatenated at runtime when assertion fails. */
-  ffi::Array<tvm::tirx::StringImm> message_parts;
+  ffi::Array<tvm::prim::StringImm> message_parts;
 
   static void RegisterReflection() {
     namespace refl = tvm::ffi::reflection;
@@ -595,6 +605,134 @@ class ElseFrame : public TIRFrame {
   }
 
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(ElseFrame, TIRFrame, ElseFrameNode);
+};
+
+class DeclBufferFrameNode : public TIRFrameNode {
+ public:
+  /*! \brief The declared buffer. */
+  tvm::tirx::BufferVar buffer;
+  /*! \brief Physical pointer expression backing the declaration. */
+  Expr data;
+  /*! \brief The buffer allocated or not. */
+  bool allocated;
+
+  static void RegisterReflection() {
+    namespace refl = tvm::ffi::reflection;
+    refl::ObjectDef<DeclBufferFrameNode>()
+        .def_ro("buffer", &DeclBufferFrameNode::buffer)
+        .def_ro("data", &DeclBufferFrameNode::data)
+        .def_ro("allocated", &DeclBufferFrameNode::allocated);
+  }
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("script.ir_builder.tirx.DeclBufferFrame", DeclBufferFrameNode,
+                                    TIRFrameNode);
+
+ public:
+  void ExitWithScope() final;
+};
+
+class DeclBufferFrame : public TIRFrame {
+ public:
+  explicit DeclBufferFrame(ffi::ObjectPtr<DeclBufferFrameNode> data) : TIRFrame(data) {
+    TVM_FFI_ICHECK(data != nullptr);
+  }
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(DeclBufferFrame, TIRFrame, DeclBufferFrameNode);
+};
+
+class ComposeOpFrameNode : public TIRFrameNode {
+ public:
+  /*! \brief The workspace of the compose op. */
+  ffi::Map<ffi::String, tvm::tirx::BufferVar> workspace;
+  /*! \brief The config of the compose op. */
+  ffi::Map<ffi::String, ffi::Any> config;
+  /*! \brief The optional dispatch variant name of the compose op. */
+  ffi::Optional<ffi::String> dispatch{std::nullopt};
+
+  static void RegisterReflection() {
+    namespace refl = tvm::ffi::reflection;
+    refl::ObjectDef<ComposeOpFrameNode>()
+        .def_ro("workspace", &ComposeOpFrameNode::workspace)
+        .def_ro("config", &ComposeOpFrameNode::config)
+        .def_ro("dispatch", &ComposeOpFrameNode::dispatch);
+  }
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("script.ir_builder.tirx.ComposeOpFrame", ComposeOpFrameNode,
+                                    TIRFrameNode);
+
+ public:
+  void ExitWithScope() final;
+};
+
+class ComposeOpFrame : public TIRFrame {
+ public:
+  explicit ComposeOpFrame(ffi::ObjectPtr<ComposeOpFrameNode> data) : TIRFrame(ffi::UnsafeInit{}) {
+    TVM_FFI_ICHECK(data != nullptr);
+    data_ = std::move(data);
+  }
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(ComposeOpFrame, TIRFrame, ComposeOpFrameNode);
+};
+class AllocBufferFrameNode : public TIRFrameNode {
+ public:
+  /*! \brief The allocated buffer. */
+  tvm::tirx::BufferVar buffer;
+
+  static void RegisterReflection() {
+    namespace refl = tvm::ffi::reflection;
+    refl::ObjectDef<AllocBufferFrameNode>().def_ro("buffer", &AllocBufferFrameNode::buffer);
+  }
+
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("script.ir_builder.tirx.AllocBufferFrame", AllocBufferFrameNode,
+                                    TIRFrameNode);
+
+ public:
+  void ExitWithScope() final;
+};
+
+class AllocBufferFrame : public TIRFrame {
+ public:
+  explicit AllocBufferFrame(ffi::ObjectPtr<AllocBufferFrameNode> data)
+      : TIRFrame(ffi::UnsafeInit{}) {
+    TVM_FFI_ICHECK(data != nullptr);
+    data_ = std::move(data);
+  }
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(AllocBufferFrame, TIRFrame, AllocBufferFrameNode);
+};
+
+/*!
+ * \brief A frame that represents a hint directive for the sketch language.
+ *
+ * \sa HintFrame
+ */
+class HintFrameNode : public TIRFrameNode {
+ public:
+  /*! \brief The free-form hint message string. */
+  ffi::String message;
+  /*! \brief Optional structured key-value attributes. */
+  ffi::Map<ffi::String, ffi::Any> attrs;
+
+  static void RegisterReflection() {
+    namespace refl = tvm::ffi::reflection;
+    refl::ObjectDef<HintFrameNode>()
+        .def_ro("message", &HintFrameNode::message)
+        .def_ro("attrs", &HintFrameNode::attrs);
+  }
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("script.ir_builder.tirx.HintFrame", HintFrameNode,
+                                    TIRFrameNode);
+
+ public:
+  void ExitWithScope() final;
+};
+
+/*!
+ * \brief Managed reference to HintFrameNode.
+ *
+ * \sa HintFrameNode
+ */
+class HintFrame : public TIRFrame {
+ public:
+  explicit HintFrame(ffi::ObjectPtr<HintFrameNode> data) : TIRFrame(ffi::UnsafeInit{}) {
+    TVM_FFI_ICHECK(data != nullptr);
+    data_ = std::move(data);
+  }
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(HintFrame, TIRFrame, HintFrameNode);
 };
 
 }  // namespace tirx

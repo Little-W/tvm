@@ -37,6 +37,7 @@
 
 #include <tvm/ffi/cast.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/prim/builtin.h>
 #include <tvm/relax/expr.h>
 #include <tvm/relax/op_attr_types.h>
 #include <tvm/s_tir/transform.h>
@@ -45,13 +46,14 @@
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 
-#include <map>
+#include <unordered_map>
 
 #include "../../arith/constraint_extract.h"
 #include "../../arith/ir_mutator_with_analyzer.h"
 #include "tvm/ir/expr.h"
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 
 using namespace arith;
@@ -69,7 +71,7 @@ class AssumeChecker : public StmtExprVisitor {
     StmtVisitor::VisitStmt(stmt);
   }
   void VisitExpr_(const CallNode* op) override {
-    if (op->op.same_as(builtin::assume())) {
+    if (op->op.same_as(tirx::builtin::assume())) {
       has_assume = true;
     }
   }
@@ -115,7 +117,7 @@ class ParseAssumeAndOvercompute : public IRMutatorWithAnalyzer {
 
  public:
   using Parent = IRMutatorWithAnalyzer;
-  explicit ParseAssumeAndOvercompute(Analyzer* analyzer) : Parent(analyzer) {}
+  explicit ParseAssumeAndOvercompute(const Analyzer& analyzer) : Parent(analyzer) {}
 
  private:
   using Parent::VisitExpr_;
@@ -123,20 +125,21 @@ class ParseAssumeAndOvercompute : public IRMutatorWithAnalyzer {
   using Parent::VisitStmt_;
 
   // This struct stores all the relevant data related to asssume statement
-  struct assume_struct {           // Consider the example : T.assume(i < 14 or A[i] == 0)
-    PrimExpr buffer_context;       // The context of the assume statement (the bound on the axis)
-    PrimExpr buffer_predicate;     // The condition inside assume statement (i < 14) excluding
-                                   // bufferload expression (A[i] == 0)
-    tirx::BufferLoad buffer_load;  // Storing the buffer load Eg: A[i] in A[i] == 0
-    PrimExpr buffer_value;         // Storing the value for the buffer Eg : 0 in A[i] == 0
+  struct assume_struct {        // Consider the example : T.assume(i < 14 or A[i] == 0)
+    PrimExpr buffer_context;    // The context of the assume statement (the bound on the axis)
+    PrimExpr buffer_predicate;  // The condition inside assume statement (i < 14) excluding
+                                // bufferload expression (A[i] == 0)
+    TensorLoad buffer_load;     // Storing the buffer load Eg: A[i] in A[i] == 0
+    PrimExpr buffer_value;      // Storing the value for the buffer Eg : 0 in A[i] == 0
     ffi::Array<PrimExpr> buffer_indices;  // Storing the indices of the buffer Eg : i
   };
   // List of conditions in a scope
   std::vector<PrimExpr> conditions_;
 
   // Storing all the buffer assumptions data in map
-  std::map<tirx::Buffer, assume_struct> map_buffer_assumption;
-  tirx::Buffer current_bufferstorenode_name;
+  std::unordered_map<tirx::BufferVar, assume_struct, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+      map_buffer_assumption;
+  tirx::BufferVar current_bufferstorenode_name;
 
   struct InternalConstraintContext {
     /* This stuct appends the constraint passed to it in the conditions list.
@@ -177,7 +180,7 @@ class ParseAssumeAndOvercompute : public IRMutatorWithAnalyzer {
 
   PrimExpr CurrentScopePredicate() const {
     /* This combines all the constraints in a scope */
-    PrimExpr predicate = Bool(true);
+    PrimExpr predicate = IntImm::Bool(true);
     for (const auto& condition : conditions_) {
       predicate = predicate && condition;
     }
@@ -190,18 +193,21 @@ class ParseAssumeAndOvercompute : public IRMutatorWithAnalyzer {
     InternalConstraintContext */
     analyzer_->Bind(op->loop_var, Range::FromMinExtent(op->min, op->extent));
     InternalConstraintContext ctx1(this, op->loop_var >= op->min);
-    InternalConstraintContext ctx2(this, op->loop_var < op->min + op->extent);
+    InternalConstraintContext ctx2(this,
+                                   static_cast<PrimExpr>(op->loop_var) < op->min + op->extent);
     return Parent::VisitStmt_(op);
   }
 
-  PrimExpr VisitExpr_(const BufferLoadNode* op) override {
-    if (map_buffer_assumption.find(op->buffer) != map_buffer_assumption.end()) {
+  Expr VisitExpr_(const TensorLoadNode* op) override {
+    if (map_buffer_assumption.find(op->source.as_or_throw<tvm::tirx::BufferVar>()) !=
+        map_buffer_assumption.end()) {
       PrimExpr buf_value;
       /* If the cuurent context where the buffer load is present is same as
       the context of the buffer assumption then, return the buffer value present in the assumption.
       This will eventually replace the bufferload value in the complete expresison */
 
-      auto buffer_assumption = map_buffer_assumption[op->buffer];
+      auto buffer_assumption =
+          map_buffer_assumption[op->source.as_or_throw<tvm::tirx::BufferVar>()];
       PrimExpr current_predicate_and_context = CurrentScopePredicate();
       PrimExpr buffer_predicate_and_context =
           buffer_assumption.buffer_context && buffer_assumption.buffer_predicate;
@@ -217,14 +223,14 @@ class ParseAssumeAndOvercompute : public IRMutatorWithAnalyzer {
   }
 
   Stmt VisitStmt_(const BufferStoreNode* op) final {
-    BufferStore store = Downcast<BufferStore>(Parent::VisitStmt_(op));
+    BufferStore store = Parent::VisitStmt_(op).as_or_throw<BufferStore>();
 
     // Eliminate the builtin if_then_else statement
     if (auto* call = op->value.as<CallNode>()) {
-      if (call->op.same_as(builtin::if_then_else())) {
-        PrimExpr cond = call->args[0];
-        PrimExpr then_clause = call->args[1];
-        PrimExpr else_clause = call->args[2];
+      if (call->op.same_as(prim::builtin::if_then_else())) {
+        PrimExpr cond = call->args[0].as_or_throw<PrimExpr>();
+        PrimExpr then_clause = call->args[1].as_or_throw<PrimExpr>();
+        PrimExpr else_clause = call->args[2].as_or_throw<PrimExpr>();
 
         PrimExpr then_clause_in_then_context;
         PrimExpr else_clause_in_then_context;
@@ -234,20 +240,20 @@ class ParseAssumeAndOvercompute : public IRMutatorWithAnalyzer {
           // Simplifying expressions in " then context "
           InternalConstraintContext then_ctx(this, cond);
           // This will call the current class's appropriate VisitStmt function
-          then_clause_in_then_context = (*this)(then_clause);
+          then_clause_in_then_context = (*this)(then_clause).as_or_throw<PrimExpr>();
           then_clause_in_then_context = analyzer_->Simplify(then_clause_in_then_context);
 
-          else_clause_in_then_context = (*this)(else_clause);
+          else_clause_in_then_context = (*this)(else_clause).as_or_throw<PrimExpr>();
           else_clause_in_then_context = analyzer_->Simplify(else_clause_in_then_context);
         }
         {
           // Simplifying expressions in " else context "
           InternalConstraintContext else_ctx(this, !cond);
           // This will call the current class's appropriate VisitStmt function
-          then_clause_in_else_context = (*this)(then_clause);
+          then_clause_in_else_context = (*this)(then_clause).as_or_throw<PrimExpr>();
           then_clause_in_else_context = analyzer_->Simplify(then_clause_in_else_context);
 
-          else_clause_in_else_context = (*this)(else_clause);
+          else_clause_in_else_context = (*this)(else_clause).as_or_throw<PrimExpr>();
           else_clause_in_else_context = analyzer_->Simplify(else_clause_in_else_context);
         }
 
@@ -267,9 +273,9 @@ class ParseAssumeAndOvercompute : public IRMutatorWithAnalyzer {
     return Parent::VisitStmt_(op);
   }
 
-  PrimExpr VisitExpr_(const CallNode* op) override {
-    if (op->op.same_as(builtin::assume())) {
-      Assume(op->args[0]);
+  Expr VisitExpr_(const CallNode* op) override {
+    if (op->op.same_as(tirx::builtin::assume())) {
+      Assume(op->args[0].as_or_throw<PrimExpr>());
     }
     return Parent::VisitExpr_(op);
   }
@@ -281,7 +287,7 @@ class ParseAssumeAndOvercompute : public IRMutatorWithAnalyzer {
   }
 
   void AssumeConstraintComponent(PrimExpr assumption) {
-    PrimExpr additional_predicate = Bool(true);
+    PrimExpr additional_predicate = IntImm::Bool(true);
     assume_struct buf_data;
 
     std::vector<PrimExpr> buffer_exprs;
@@ -308,7 +314,7 @@ class ParseAssumeAndOvercompute : public IRMutatorWithAnalyzer {
     TVM_FFI_ICHECK_EQ(buffer_exprs.size(), 1)
         << "T.assume must contain only a single buffer expression";
 
-    auto* as_equal_node = buffer_exprs[0].as<tirx::EQNode>();
+    auto* as_equal_node = buffer_exprs[0].as<prim::EQNode>();
     TVM_FFI_ICHECK(as_equal_node)
         << "T.assume buffer constraint must be of the form 'buffer[indices] == "
            "value', but received "
@@ -322,12 +328,12 @@ class ParseAssumeAndOvercompute : public IRMutatorWithAnalyzer {
 
     // Parse the statement and store the desired values
     // Ex: A[i]==0, load = A[i], value = 0
-    tirx::BufferLoad load;
+    TensorLoad load;
     PrimExpr value;
-    if (auto opt = as_equal_node->a.as<tirx::BufferLoad>()) {
+    if (auto opt = as_equal_node->a.as<TensorLoad>()) {
       load = opt.value();
       value = as_equal_node->b;
-    } else if (auto opt = as_equal_node->b.as<tirx::BufferLoad>()) {
+    } else if (auto opt = as_equal_node->b.as<TensorLoad>()) {
       load = opt.value();
       value = as_equal_node->a;
     } else {
@@ -345,11 +351,12 @@ class ParseAssumeAndOvercompute : public IRMutatorWithAnalyzer {
     for (size_t i = 0; i < load->indices.size(); i++) {
       buf_data.buffer_indices.push_back(analyzer_->Simplify(load->indices[i]));
     }
-    map_buffer_assumption[buf_data.buffer_load->buffer] = buf_data;
+    map_buffer_assumption[buf_data.buffer_load->source.as_or_throw<tvm::tirx::BufferVar>()] =
+        buf_data;
 
     auto has_side_effect = tirx::SideEffect(value) > tirx::CallEffectKind::kPure;
     TVM_FFI_ICHECK(!has_side_effect)
-        << "Buffer value in constraint must be pure expression, but was " << value;
+        << "BufferVar value in constraint must be pure expression, but was " << value;
     if (has_side_effect) {
       return;
     }
@@ -366,11 +373,11 @@ Pass UseAssumeToReduceBranches() {
     // The pass runs & eliminates pad branch with overcompute only if,
     // the primfunc has op_pattern defined and is an elementwise op.
     // AnnotateTIROpPattern pass will set op_pattern in op attributes of the primfunc.
-    if (n->attrs.GetAttr<Integer>("op_pattern").defined()) {
-      ffi::Optional<Integer> opt_pattern = f->GetAttr<Integer>("op_pattern");
-      if (opt_pattern.defined()) {
+    if (n->attrs.GetAttr<int64_t>("op_pattern").has_value()) {
+      ffi::Optional<int64_t> opt_pattern = f->GetAttr<int64_t>("op_pattern");
+      if (opt_pattern.has_value()) {
         relax::OpPatternKind pattern;
-        pattern = static_cast<relax::OpPatternKind>(Downcast<IntImm>(opt_pattern)->value);
+        pattern = static_cast<relax::OpPatternKind>(opt_pattern.value());
 
         if (pattern == relax::OpPatternKind::kElemWise ||
             pattern == relax::OpPatternKind::kBroadcast) {
@@ -380,7 +387,7 @@ Pass UseAssumeToReduceBranches() {
 
           if (assume_checker.has_assume) {
             // Leverage from assume and eliminate the branch
-            ParseAssumeAndOvercompute func_analyzer_mutator(&analyzer);
+            ParseAssumeAndOvercompute func_analyzer_mutator(analyzer);
             n->body = func_analyzer_mutator(std::move(n->body));
           }
         }

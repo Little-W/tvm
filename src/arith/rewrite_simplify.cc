@@ -26,6 +26,8 @@
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/cast.h>
+#include <tvm/ir/op.h>
+#include <tvm/ir/prim/builtin.h>
 #include <tvm/tirx/builtin.h>
 #include <tvm/tirx/op.h>
 
@@ -33,15 +35,45 @@
 #include <tuple>
 #include <utility>
 
-#include "../target/datatype/registry.h"
+#include "../tirx/analysis/check_contains.h"
 #include "conjunctive_normal_form.h"
 #include "const_fold.h"
 #include "constraint_extract.h"
 #include "pattern_match.h"
-#include "scalable_expression.h"
 
 namespace tvm {
 namespace arith {
+
+namespace {
+// File-local helper: true if `expr` is a call to prim::builtin::vscale().
+bool IsVScaleCall(const PrimExpr& expr) {
+  if (const auto* call = expr.as<CallNode>()) {
+    return call->op.same_as(prim::builtin::vscale());
+  }
+  return false;
+}
+
+// File-local helper: true if `expr` contains a call to prim::builtin::vscale().
+bool ContainsVscaleCall(const PrimExpr& expr) {
+  return tirx::CheckContains::ExprContains(expr, IsVScaleCall);
+}
+
+TVM_FFI_INLINE bool IsVectorExpr(const ExprNode* expr) {
+  PrimType ty = expr->ty.as_or_throw<PrimType>();
+  return ty.IsScalableVector() || ty.IsFixedLengthVector();
+}
+
+// File-local helper: returns the vscale multiplier if `lanes` is of the form
+// `multiplier * vscale()` or `vscale() * multiplier`, nullopt otherwise.
+std::optional<int> ExtractVscaleFactor(const PrimExpr& lanes) {
+  PVar<IntImm> multiplier;
+  PCallExpr<PVscaleOp> vscale;
+  if (PMatchesOneOf(multiplier * vscale, vscale * multiplier).Match(lanes)) {
+    return multiplier.Eval()->value;
+  }
+  return std::nullopt;
+}
+}  // namespace
 
 using namespace tirx;
 
@@ -194,7 +226,7 @@ CompareResult RewriteSimplifier::Impl::TryComparisonOfProductAndSum(const PrimEx
     PVar<PrimExpr> A, B, C, D;
 
     // diff is `(A+B)*C - (A*B)*D`.
-    PrimExpr diff = this->VisitExpr(x - y);
+    PrimExpr diff = this->VisitPrimExpr(x - y);
 
     if (PMatchesOneOf{
             (A + B) * C + (A * B) * D,
@@ -211,7 +243,7 @@ CompareResult RewriteSimplifier::Impl::TryComparisonOfProductAndSum(const PrimEx
                    (B * A) + (A + B) * C,
                }
                    .Match(diff)) {
-      return std::tuple{A.Eval(), B.Eval(), C.Eval(), Integer(-1)};
+      return std::tuple{A.Eval(), B.Eval(), C.Eval(), IntImm::Int32(-1)};
     } else {
       return std::nullopt;
     }
@@ -331,7 +363,7 @@ CompareResult RewriteSimplifier::Impl::TryCompare(const PrimExpr& x, int64_t val
   //
   // For stronger comparison proof that is out of the recursive simplifcation
   // consider look at analyzer::CanProveStrong
-  PrimExpr diff = this->VisitExpr(x);
+  PrimExpr diff = this->VisitPrimExpr(x);
   if (const auto* ptr = diff.as<IntImmNode>()) {
     if (ptr->value == val) {
       return CompareResult::kEQ;
@@ -368,7 +400,7 @@ CompareResult RewriteSimplifier::Impl::TryCompare(const PrimExpr& x, int64_t val
   return CompareResult::kUnknown;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr(const PrimExpr& e) {
+Expr RewriteSimplifier::Impl::VisitExpr(const Expr& e) {
   stats_.nodes_visited++;
   return IRMutatorWithAnalyzer::VisitExpr(e);
 }
@@ -386,10 +418,10 @@ void RewriteSimplifier::Impl::Update(const Var& var, const PrimExpr& info, bool 
   var_map_[var] = info;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const AddNode* op) {
-  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op);
-  op = ret.as<AddNode>();
-  if (auto const_res = TryConstFold<Add>(op->a, op->b)) return const_res.value();
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::AddNode* op) {
+  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<PrimExpr>();
+  op = ret.as<prim::AddNode>();
+  if (auto const_res = TryConstFold<prim::Add>(op->a, op->b)) return const_res.value();
   // Pattern var to match any expression
   PVar<PrimExpr> x, y, z, b1, b2, s1, s2;
   // Pattern var match IntImm
@@ -399,7 +431,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const AddNode* op) {
   // Pattern var for lanes in broadcast and ramp
   PVar<PrimExpr> lanes;
   // Vector rules
-  if (op->dtype.is_scalable_or_fixed_length_vector()) {
+  if (IsVectorExpr(op)) {
     TVM_TRY_REWRITE(ramp(b1, s1, lanes) + ramp(b2, s2, lanes), ramp(b1 + b2, s1 + s2, lanes));
     TVM_TRY_REWRITE(ramp(b1, s1, lanes) + broadcast(x, lanes), ramp(b1 + x, s1, lanes));
     TVM_TRY_REWRITE(broadcast(x, lanes) + ramp(b1, s1, lanes), ramp(x + b1, s1, lanes));
@@ -407,7 +439,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const AddNode* op) {
     TVM_TRY_REWRITE_IF(x + broadcast(c4, lanes), x, c4.Eval()->value == 0.0f);
   }
 
-  if (IsIndexType(op->dtype)) {
+  if (IsIndexTypedExpr(op)) {
     // Index rules
     // cancelation rules
     TVM_TRY_REWRITE((x - y) + y, x);
@@ -500,26 +532,27 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const AddNode* op) {
   return ret;
 }
 
-std::function<void()> RewriteSimplifier::Impl::EnterConstraint(const PrimExpr& constraint) {
+std::function<void()> RewriteSimplifier::Impl::EnterConstraint(const PrimExpr& constraint,
+                                                               bool is_assume) {
   size_t old_literal_size = literal_constraints_.size();
   // we will compare the already simplified result with the constraint,
   // so simplify the constraint as well
-  PrimExpr new_constraint = operator()(constraint);
+  PrimExpr new_constraint = VisitPrimExpr(constraint);
   for (const PrimExpr& subconstraint : ExtractConstraints(new_constraint, false)) {
-    if (SideEffect(subconstraint) <= CallEffectKind::kPure) {
+    if (is_assume || SideEffect(subconstraint) <= CallEffectKind::kPure) {
       literal_constraints_.push_back(subconstraint);
       PrimExpr negation;
-      if (subconstraint.dtype().is_bool()) {
+      if (subconstraint.ty().MatchesElementType(DLDataTypeCode::kDLBool, 8)) {
         // We could apply NormalizeBooleanOperators during
         // TryMatchLiteralConstraint, but that would require
         // performing a rewrite of each expression being checked.
         // This way, we only apply a rewrite for each constraint being
         // applied.
-        negation = NormalizeBooleanOperators(Not(subconstraint));
+        negation = NormalizeBooleanOperators(prim::Not(subconstraint));
       } else {
-        negation = subconstraint == make_zero(subconstraint.dtype());
+        negation = subconstraint == IntImm(subconstraint.ty(), 0);
       }
-      literal_constraints_.push_back(Not(negation));
+      literal_constraints_.push_back(prim::Not(negation));
     }
   }
   stats_.constraints_entered++;
@@ -537,10 +570,10 @@ RewriteSimplifier::Extension RewriteSimplifier::Impl::GetEnabledExtensions() con
   return enabled_extensions_;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const SubNode* op) {
-  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op);
-  op = ret.as<SubNode>();
-  if (auto const_res = TryConstFold<Sub>(op->a, op->b)) return const_res.value();
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::SubNode* op) {
+  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<PrimExpr>();
+  op = ret.as<prim::SubNode>();
+  if (auto const_res = TryConstFold<prim::Sub>(op->a, op->b)) return const_res.value();
   // Pattern var to match any expression
   PVar<PrimExpr> x, y, z, b1, b2, s1, s2;
   // Pattern var match IntImm
@@ -549,14 +582,14 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const SubNode* op) {
   PVar<PrimExpr> lanes;
 
   // Vector rules
-  if (op->dtype.is_scalable_or_fixed_length_vector()) {
+  if (IsVectorExpr(op)) {
     TVM_TRY_REWRITE(ramp(b1, s1, lanes) - ramp(b2, s2, lanes), ramp(b1 - b2, s1 - s2, lanes));
     TVM_TRY_REWRITE(ramp(b1, s1, lanes) - broadcast(x, lanes), ramp(b1 - x, s1, lanes));
     TVM_TRY_REWRITE(broadcast(x, lanes) - ramp(b1, s1, lanes), ramp(x - b1, 0 - s1, lanes));
     TVM_TRY_REWRITE(broadcast(x, lanes) - broadcast(y, lanes), broadcast(x - y, lanes));
   }
 
-  if (IsIndexType(op->dtype)) {
+  if (IsIndexTypedExpr(op)) {
     // Index rules
     // cancelation rules
     TVM_TRY_REWRITE(matches_one_of((x + y) - y, (y + x) - y), x);
@@ -726,10 +759,10 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const SubNode* op) {
   return ret;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const MulNode* op) {
-  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op);
-  op = ret.as<MulNode>();
-  if (auto const_res = TryConstFold<Mul>(op->a, op->b)) return const_res.value();
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::MulNode* op) {
+  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<PrimExpr>();
+  op = ret.as<prim::MulNode>();
+  if (auto const_res = TryConstFold<prim::Mul>(op->a, op->b)) return const_res.value();
   // Pattern var to match any expression
   PVar<PrimExpr> x, y, z, b1, b2, s1, s2;
   // Pattern var match IntImm
@@ -739,7 +772,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const MulNode* op) {
   // Pattern var for lanes in broadcast and ramp
   PVar<PrimExpr> lanes;
   // Vector rules
-  if (op->dtype.is_scalable_or_fixed_length_vector()) {
+  if (IsVectorExpr(op)) {
     TVM_TRY_REWRITE(broadcast(x, lanes) * broadcast(y, lanes), broadcast(x * y, lanes));
     TVM_TRY_REWRITE(matches_one_of(ramp(b1, s1, lanes) * broadcast(x, lanes),
                                    broadcast(x, lanes) * ramp(b1, s1, lanes)),
@@ -747,7 +780,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const MulNode* op) {
     TVM_TRY_REWRITE_IF(broadcast(c3, lanes) * x, broadcast(c3, lanes), c3.Eval()->value == 0.0f);
   }
 
-  if (IsIndexType(op->dtype)) {
+  if (IsIndexTypedExpr(op)) {
     // constant simplification rule
     TVM_TRY_REWRITE((x + c1) * c2, x * c2 + c1 * c2);
     TVM_TRY_REWRITE((x * c1) * c2, x * (c1 * c2));
@@ -765,10 +798,10 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const MulNode* op) {
   return ret;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const DivNode* op) {
-  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op);
-  op = ret.as<DivNode>();
-  if (auto const_res = TryConstFold<Div>(op->a, op->b)) return const_res.value();
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::DivNode* op) {
+  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<PrimExpr>();
+  op = ret.as<prim::DivNode>();
+  if (auto const_res = TryConstFold<prim::Div>(op->a, op->b)) return const_res.value();
   // Pattern var to match any expression
   PVar<PrimExpr> x, y, z, b1;
   // Pattern var match IntImm
@@ -777,7 +810,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const DivNode* op) {
   PVar<PrimExpr> lanes;
 
   // Vector rules
-  if (op->dtype.is_scalable_or_fixed_length_vector()) {
+  if (IsVectorExpr(op)) {
     // NOTE: use div as the pattern also works for float.
     TVM_TRY_REWRITE(div(broadcast(x, lanes), broadcast(y, lanes)), broadcast(div(x, y), lanes));
     // ramp / bcast
@@ -789,7 +822,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const DivNode* op) {
         return ramp(div(b1, c2), div(c1, c2), lanes).Eval();
       }
       // If all possible indices in ramp are the same.
-      if (CanProveGreaterEqual(b1.Eval(), 0) && !arith::ExtractVscaleFactor(lanes.Eval())) {
+      if (CanProveGreaterEqual(b1.Eval(), 0) && !ExtractVscaleFactor(lanes.Eval())) {
         ModularSet bmod = analyzer_->modular_set(b1.Eval());
         int64_t ramp_min = bmod->base / c2val;
         auto lanes_int = lanes.Eval().as<IntImmNode>()->value;
@@ -801,7 +834,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const DivNode* op) {
     }
   }
 
-  if (IsIndexType(op->dtype)) {
+  if (IsIndexTypedExpr(op)) {
     // Be-aware of the division rules:
     // We adopt the default C division uses truncation instead of floordiv.
     // This means most rules need to check non-negativeness of the operands.
@@ -813,7 +846,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const DivNode* op) {
     if (truncdiv(c1, c2).Match(ret)) {
       int64_t c1val = c1.Eval()->value;
       int64_t c2val = c2.Eval()->value;
-      return make_const(op->dtype, truncdiv(c1val, c2val));
+      return IntImm(op->ty.as_or_throw<PrimType>(), truncdiv(c1val, c2val));
     }
 
     // while it is always true for trunc div
@@ -918,10 +951,10 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const DivNode* op) {
   return ret;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const ModNode* op) {
-  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op);
-  op = ret.as<ModNode>();
-  if (auto const_res = TryConstFold<Mod>(op->a, op->b)) return const_res.value();
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::ModNode* op) {
+  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<PrimExpr>();
+  op = ret.as<prim::ModNode>();
+  if (auto const_res = TryConstFold<prim::Mod>(op->a, op->b)) return const_res.value();
 
   // Pattern var to match any expression
   PVar<PrimExpr> x, y, z, b1;
@@ -931,7 +964,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const ModNode* op) {
   PVar<PrimExpr> lanes;
 
   // Vector rules
-  if (op->dtype.is_scalable_or_fixed_length_vector()) {
+  if (IsVectorExpr(op)) {
     TVM_TRY_REWRITE(truncmod(broadcast(x, lanes), broadcast(y, lanes)),
                     broadcast(truncmod(x, y), lanes));
 
@@ -946,7 +979,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const ModNode* op) {
       // If all possible indices in ramp are the same.
       if (CanProveGreaterEqual(b1.Eval(), 0)) {
         ModularSet bmod = analyzer_->modular_set(b1.Eval());
-        if (!arith::ExtractVscaleFactor(lanes.Eval())) {
+        if (!ExtractVscaleFactor(lanes.Eval())) {
           auto lanes_int = lanes.Eval().as<IntImmNode>()->value;
           int64_t ramp_min = bmod->base / c2val;
           int64_t ramp_max = (bmod->base + (lanes_int - 1) * c1val) / c2val;
@@ -968,7 +1001,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const ModNode* op) {
     }
   }
 
-  if (IsIndexType(op->dtype)) {
+  if (IsIndexTypedExpr(op)) {
     // Be-aware of the division rules:
     // We adopt the default C division uses truncation instead of floordiv.
     // This means most rules need to check non-negativeness of the operands.
@@ -993,7 +1026,8 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const ModNode* op) {
     // canonicalization: x % c == x % (-c) for truncated division
     // NOTE: trunc div required
     TVM_TRY_RECURSIVE_REWRITE_IF(
-        truncmod(x, c1), truncmod(x, PConst<PrimExpr>(make_const(op->dtype, -c1.Eval()->value))),
+        truncmod(x, c1),
+        truncmod(x, PConst<PrimExpr>(IntImm(op->ty.as_or_throw<PrimType>(), -c1.Eval()->value))),
         c1.Eval()->value < 0);
 
     // try modular analysis
@@ -1008,10 +1042,10 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const ModNode* op) {
   return ret;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const FloorDivNode* op) {
-  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op);
-  op = ret.as<FloorDivNode>();
-  if (auto const_res = TryConstFold<FloorDiv>(op->a, op->b)) return const_res.value();
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::FloorDivNode* op) {
+  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<PrimExpr>();
+  op = ret.as<prim::FloorDivNode>();
+  if (auto const_res = TryConstFold<prim::FloorDiv>(op->a, op->b)) return const_res.value();
   // Pattern var to match any expression
   PVar<PrimExpr> x, y, z, b1;
   // Pattern var match IntImm
@@ -1020,7 +1054,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const FloorDivNode* op) {
   PVar<PrimExpr> lanes;
 
   // Vector rules
-  if (op->dtype.is_scalable_or_fixed_length_vector()) {
+  if (IsVectorExpr(op)) {
     TVM_TRY_REWRITE(floordiv(broadcast(x, lanes), broadcast(y, lanes)),
                     broadcast(floordiv(x, y), lanes));
     // ramp // bcast
@@ -1032,7 +1066,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const FloorDivNode* op) {
         return ramp(floordiv(b1, c2), floordiv(c1, c2), lanes).Eval();
       }
       // If all possible indices in ramp are the same.
-      if (!arith::ExtractVscaleFactor(lanes.Eval())) {
+      if (!ExtractVscaleFactor(lanes.Eval())) {
         ModularSet bmod = analyzer_->modular_set(b1.Eval());
         int64_t ramp_min = floordiv(bmod->base, c2val);
         auto lanes_int = lanes.Eval().as<IntImmNode>()->value;
@@ -1051,7 +1085,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const FloorDivNode* op) {
     }
   }
 
-  if (IsIndexType(op->dtype)) {
+  if (IsIndexTypedExpr(op)) {
     // Be-aware of the division rules: this is floor division.
     TVM_TRY_REWRITE_IF(floordiv(floordiv(x, c1), c2), floordiv(x, c1 * c2),
                        c1.Eval()->value > 0 && c2.Eval()->value > 0);
@@ -1063,7 +1097,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const FloorDivNode* op) {
         floordiv(y + x * c1, c2).Match(ret)) {
       int64_t c1val = c1.Eval()->value;
       int64_t c2val = c2.Eval()->value;
-      PrimExpr yval = y.EvalOr(Integer(0));
+      PrimExpr yval = y.EvalOr(IntImm::Int32(0));
       if (c2val == 0) return ret;
 
       // try eliminate residue part
@@ -1072,7 +1106,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const FloorDivNode* op) {
       PrimExpr y_div = CanProveEqual(floordiv(yval, c2val), 0) ? 0 : floordiv(yval, c2val);
       auto bound = analyzer_->const_int_bound(residue);
       if (bound.defined() && bound->max_value == bound->min_value) {
-        return x.Eval() * floordiv(c1val, c2.Eval()) + (y_div + Integer(bound->max_value));
+        return x.Eval() * floordiv(c1val, c2.Eval()) + (y_div + IntImm::Int32(bound->max_value));
       }
 
       // try simplify divisor
@@ -1124,6 +1158,12 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const FloorDivNode* op) {
     TVM_TRY_REWRITE_IF(floordiv(x + c1, c2), floordiv(x, c2) + floordiv(c1, c2),
                        c2.Eval()->value > 0 && c1.Eval()->value % c2.Eval()->value == 0);
 
+    TVM_TRY_REWRITE_IF(
+        floordiv(x + c1, c2), floordiv(c1, c2),
+        c1.Eval()->value > 0 && c2.Eval()->value > 0 &&
+            CanProveGreaterEqual(x.Eval(), -(c1.Eval()->value % c2.Eval()->value)) &&
+            CanProveLess(x.Eval(), c2.Eval()->value - (c1.Eval()->value % c2.Eval()->value)));
+
     TVM_TRY_REWRITE_IF(floordiv(x * c1, x * c2), floordiv(c1, c2), c2.Eval()->value > 0);
 
     TVM_TRY_REWRITE_IF(matches_one_of(floordiv(x + y, x), floordiv(y + x, x)), floordiv(y, x) + 1,
@@ -1150,23 +1190,74 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const FloorDivNode* op) {
                        ContainsVscaleCall(y.Eval()) && CanProveGreaterEqual(x.Eval(), 0) &&
                            CanProveGreaterEqual(y.Eval(), 0) && CanProve(x.Eval() < y.Eval()));
   }
+
+  // Unsigned (uint32/uint64): the signed IsIndexType block above is skipped for
+  // unsigned operands (see the note in the FloorMod handler). Only the
+  // OVERFLOW-FREE identities are valid here.
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
+  if (op_ty.MatchesCode(DLDataTypeCode::kDLUInt) && (op_ty.bits() == 32 || op_ty.bits() == 64)) {
+    TVM_TRY_REWRITE(floordiv(x, x), OneWithTypeLike(x));            // x / x -> 1  (x != 0)
+    TVM_TRY_REWRITE_IF(floordiv(x, c1), x, c1.Eval()->value == 1);  // x / 1 -> x
+    // Unsigned x is always >= 0, so x / c2 == 0 when x < c2 is provable from
+    // the interval bound (const_int_bound is dtype-agnostic; CanProve's
+    // comparison machinery is signed-centric and can't be used here).
+    if (floordiv(x, c2).Match(ret) && c2.Eval()->value > 0) {
+      ConstIntBound x_bound = analyzer_->const_int_bound(x.Eval());
+      if (x_bound->min_value >= 0 && x_bound->max_value < c2.Eval()->value) {
+        return ZeroWithTypeLike(x).Eval();
+      }
+    }
+
+    // Enabled only under the caller's no-overflow assertion (uint_as_index):
+    // these floordiv identities are unsound in general for unsigned
+    // wraparound (the quotient's high bits are lost when x*c1 overflows), but
+    // are exact in the asserted no-overflow domain. Each application is
+    // logged for audit.
+    if (uint_as_index::Enabled()) {
+      if (floordiv(x * c1, c2).Match(ret) && c2.Eval()->value > 0 &&
+          c1.Eval()->value % c2.Eval()->value == 0) {
+        LOG(WARNING) << "arith: no-overflow floordiv rule on unsigned expr: " << ret;
+        return (x * floordiv(c1, c2)).Eval();
+      }
+      if (floordiv(x * c1 + y, c2).Match(ret) && c2.Eval()->value > 0 &&
+          c1.Eval()->value % c2.Eval()->value == 0) {
+        LOG(WARNING) << "arith: no-overflow floordiv rule on unsigned expr: " << ret;
+        return (x * floordiv(c1, c2) + floordiv(y, c2)).Eval();
+      }
+      if (floordiv(y + x * c1, c2).Match(ret) && c2.Eval()->value > 0 &&
+          c1.Eval()->value % c2.Eval()->value == 0) {
+        LOG(WARNING) << "arith: no-overflow floordiv rule on unsigned expr: " << ret;
+        return (x * floordiv(c1, c2) + floordiv(y, c2)).Eval();
+      }
+      if (floordiv(x * c1 + y + z, c2).Match(ret) && c2.Eval()->value > 0 &&
+          c1.Eval()->value % c2.Eval()->value == 0) {
+        LOG(WARNING) << "arith: no-overflow floordiv rule on unsigned expr: " << ret;
+        return (x * floordiv(c1, c2) + floordiv(y + z, c2)).Eval();
+      }
+      if (floordiv(y + x * c1 + z, c2).Match(ret) && c2.Eval()->value > 0 &&
+          c1.Eval()->value % c2.Eval()->value == 0) {
+        LOG(WARNING) << "arith: no-overflow floordiv rule on unsigned expr: " << ret;
+        return (x * floordiv(c1, c2) + floordiv(y + z, c2)).Eval();
+      }
+    }
+  }
   return ret;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const FloorModNode* op) {
-  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op);
-  op = ret.as<FloorModNode>();
-  if (auto const_res = TryConstFold<FloorMod>(op->a, op->b)) return const_res.value();
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::FloorModNode* op) {
+  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<PrimExpr>();
+  op = ret.as<prim::FloorModNode>();
+  if (auto const_res = TryConstFold<prim::FloorMod>(op->a, op->b)) return const_res.value();
 
   // Pattern var to match any expression
   PVar<PrimExpr> x, y, z, b1;
   // Pattern var match IntImm
-  PVar<IntImm> c1, c2;
+  PVar<IntImm> c1, c2, c3;
   // Pattern var for lanes in broadcast and ramp
   PVar<PrimExpr> lanes;
 
   // Vector rules
-  if (op->dtype.is_scalable_or_fixed_length_vector()) {
+  if (IsVectorExpr(op)) {
     TVM_TRY_REWRITE(floormod(broadcast(x, lanes), broadcast(y, lanes)),
                     broadcast(floormod(x, y), lanes));
 
@@ -1180,7 +1271,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const FloorModNode* op) {
       }
       // If all possible indices in ramp are the same.
       ModularSet bmod = analyzer_->modular_set(b1.Eval());
-      if (!arith::ExtractVscaleFactor(lanes.Eval())) {
+      if (!ExtractVscaleFactor(lanes.Eval())) {
         int64_t ramp_min = floordiv(bmod->base, c2val);
         auto lanes_int = lanes.Eval().as<IntImmNode>()->value;
         int64_t ramp_max = floordiv(bmod->base + (lanes_int - 1) * c1val, c2val);
@@ -1206,7 +1297,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const FloorModNode* op) {
     }
   }
 
-  if (IsIndexType(op->dtype)) {
+  if (IsIndexTypedExpr(op)) {
     // Be-aware of the division rules: we use floordiv/floormod here
     TVM_TRY_REWRITE_IF(floormod(x * c1, c2), floormod(x * floormod(c1, c2), c2),
                        c2.Eval()->value != 0);
@@ -1217,7 +1308,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const FloorModNode* op) {
                            CanProveEqual(floordiv(y.Eval(), c1.Eval()), 0));
 
     TVM_TRY_REWRITE_IF(floormod(x * c1 + y, c2), floormod(x * floormod(c1, c2) + y, c2),
-                       c2.Eval()->value > 0);
+                       c2.Eval()->value > 0 && c1.Eval()->value % c2.Eval()->value == 0);
 
     // (x + 5) % 2 -> (x + 1) %2,  (x + 3) % 3 => x
     TVM_TRY_REWRITE_IF(
@@ -1225,7 +1316,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const FloorModNode* op) {
         c2.Eval()->value > 0 && (c1.Eval()->value >= c2.Eval()->value || c1.Eval()->value < 0));
 
     TVM_TRY_REWRITE_IF(floormod(x + y * c1, c2), floormod(x + y * floormod(c1, c2), c2),
-                       c2.Eval()->value > 0);
+                       c2.Eval()->value > 0 && c1.Eval()->value % c2.Eval()->value == 0);
 
     TVM_TRY_REWRITE_IF(floormod(x * c1, x * c2), x * floormod(c1, c2), c2.Eval()->value != 0);
 
@@ -1267,13 +1358,68 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const FloorModNode* op) {
       }
     }
   }
+
+  // Unsigned (uint32/uint64) index arithmetic. The signed IsIndexType rewrite
+  // block above is skipped for unsigned operands: signed-overflow-is-UB lets
+  // those rules assume no wraparound, which is UNSOUND for unsigned (e.g.
+  // floormod(x*y, y) -> 0 fails when x*y wraps mod 2^bits). Only the
+  // OVERFLOW-FREE identities are valid here.
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
+  if (op_ty.MatchesCode(DLDataTypeCode::kDLUInt) && (op_ty.bits() == 32 || op_ty.bits() == 64)) {
+    const int64_t op_bits = op_ty.bits();
+    const auto is_pow2_le_bits = [op_bits](int64_t v) {
+      return v > 0 && (v & (v - 1)) == 0 &&
+             (op_bits < 64 ? v <= (int64_t{1} << op_bits) : v <= (int64_t{1} << 63));
+    };
+    TVM_TRY_REWRITE(floormod(x, x), ZeroWithTypeLike(x));  // x % x -> 0  (x != 0)
+    TVM_TRY_REWRITE_IF(floormod(x, c1), ZeroWithTypeLike(x),
+                       c1.Eval()->value == 1);  // x % 1 -> 0
+    // When c1 is a multiple of c2, x * c1 is too — but the identity is only
+    // sound when c2 | 2^bits: otherwise the wraparound subtraction of
+    // k*2^bits changes residues mod c2. (No non-pow2 c2 occurs in practice;
+    // probed across the arith/copy/kernel test suites.)
+    TVM_TRY_REWRITE_IF(floormod(x * c1, c2), ZeroWithTypeLike(x),
+                       c2.Eval()->value != 0 && c1.Eval()->value % c2.Eval()->value == 0 &&
+                           is_pow2_le_bits(c2.Eval()->value));
+
+    // When c2 divides 2^bits, reducing mod 2^bits does not change residues
+    // mod c2, so modular analysis is sound for unsigned operands too.
+    if (floormod(x, c2).Match(ret) && is_pow2_le_bits(c2.Eval()->value)) {
+      const int64_t c2val = c2.Eval()->value;
+      // x = coeff * q + base stays congruent mod c2 when c2 | 2^bits, so
+      // the signed block's modular-analysis branch is valid here as well.
+      ModularSet mod = analyzer_->modular_set(x.Eval());
+      if (mod->coeff % c2val == 0) {
+        return floormod(mod->base, c2).Eval();
+      }
+    }
+
+    // Under the caller's no-overflow assertion (uint_as_index) the pow2
+    // restriction above disappears: without wraparound the residues are the
+    // plain integer ones, so these hold for any c2 != 0. Each application is
+    // logged for audit.
+    if (uint_as_index::Enabled()) {
+      if (floormod(x * c1, c2).Match(ret) && c2.Eval()->value != 0 &&
+          c1.Eval()->value % c2.Eval()->value == 0) {
+        LOG(WARNING) << "arith: no-overflow floormod rule on unsigned expr: " << ret;
+        return ZeroWithTypeLike(x).Eval();
+      }
+      if (floormod(x, c2).Match(ret) && c2.Eval()->value > 0) {
+        ModularSet mod = analyzer_->modular_set(x.Eval());
+        if (mod->coeff % c2.Eval()->value == 0) {
+          LOG(WARNING) << "arith: no-overflow floormod rule on unsigned expr: " << ret;
+          return floormod(mod->base, c2).Eval();
+        }
+      }
+    }
+  }
   return ret;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const MinNode* op) {
-  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op);
-  op = ret.as<MinNode>();
-  if (auto const_res = TryConstFold<Min>(op->a, op->b)) return const_res.value();
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::MinNode* op) {
+  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<PrimExpr>();
+  op = ret.as<prim::MinNode>();
+  if (auto const_res = TryConstFold<prim::Min>(op->a, op->b)) return const_res.value();
 
   // Pattern var to match any expression
   PVar<PrimExpr> x, y, z, s1, s2;
@@ -1282,12 +1428,12 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const MinNode* op) {
   PVar<PrimExpr> lanes;
 
   // vector rule
-  if (op->dtype.is_scalable_or_fixed_length_vector()) {
+  if (IsVectorExpr(op)) {
     TVM_TRY_REWRITE(min(broadcast(x, lanes), broadcast(y, lanes)), broadcast(min(x, y), lanes));
     TVM_TRY_REWRITE(min(min(x, broadcast(y, lanes)), broadcast(z, lanes)),
                     min(x, broadcast(min(y, z), lanes)));
   }
-  if (IsIndexType(op->dtype)) {
+  if (IsIndexTypedExpr(op)) {
     TVM_TRY_REWRITE(min(x, x), x);
 
     // constant int bound
@@ -1454,10 +1600,10 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const MinNode* op) {
   return ret;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const MaxNode* op) {
-  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op);
-  op = ret.as<MaxNode>();
-  if (auto const_res = TryConstFold<Max>(op->a, op->b)) return const_res.value();
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::MaxNode* op) {
+  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<PrimExpr>();
+  op = ret.as<prim::MaxNode>();
+  if (auto const_res = TryConstFold<prim::Max>(op->a, op->b)) return const_res.value();
 
   // Pattern var to match any expression
   PVar<PrimExpr> x, y, z, s1, s2;
@@ -1466,12 +1612,12 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const MaxNode* op) {
   PVar<PrimExpr> lanes;
 
   // vector rule
-  if (op->dtype.is_scalable_or_fixed_length_vector()) {
+  if (IsVectorExpr(op)) {
     TVM_TRY_REWRITE(max(broadcast(x, lanes), broadcast(y, lanes)), broadcast(max(x, y), lanes));
     TVM_TRY_REWRITE(max(max(x, broadcast(y, lanes)), broadcast(z, lanes)),
                     max(x, broadcast(max(y, z), lanes)));
   }
-  if (IsIndexType(op->dtype)) {
+  if (IsIndexTypedExpr(op)) {
     TVM_TRY_REWRITE(max(x, x), x);
 
     // constant int bound
@@ -1649,25 +1795,25 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const MaxNode* op) {
 
 ffi::Optional<PrimExpr> RewriteSimplifier::Impl::TryMatchLiteralConstraint(
     const PrimExpr& expr) const {
-  PrimExpr negation = Not(expr);
+  PrimExpr negation = prim::Not(expr);
 
   ExprDeepEqual expr_equal;
   for (const auto& constraint : literal_constraints_) {
     if (expr_equal(constraint, expr)) {
-      return make_const(expr->dtype, true);
+      return MakeConst(expr.ty(), true);
     }
     if (expr_equal(constraint, negation)) {
-      return make_const(expr->dtype, false);
+      return MakeConst(expr.ty(), false);
     }
   }
   return std::nullopt;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const EQNode* op) {
-  EQ ret = Downcast<EQ>(IRMutatorWithAnalyzer::VisitExpr_(op));
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::EQNode* op) {
+  prim::EQ ret = IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<prim::EQ>();
   op = ret.get();
 
-  if (auto const_res = TryConstFold<EQ>(op->a, op->b)) {
+  if (auto const_res = TryConstFold<prim::EQ>(op->a, op->b)) {
     return const_res.value();
   }
   if (auto match = TryMatchLiteralConstraint(ret)) {
@@ -1677,26 +1823,26 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const EQNode* op) {
   return ApplyRewriteRules(ret);
 }
 
-PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(EQ ret) {
+PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(prim::EQ ret) {
   // Pattern var to match any expression
   PVar<PrimExpr> x, y;
   // Pattern var match IntImm
   PVar<IntImm> c1, c2;
   PVar<PrimExpr> lanes;
-  PConst<PrimExpr> ctrue(make_const(ret->dtype, true));
+  PConst<PrimExpr> ctrue(MakeConst(ret->ty.as_or_throw<PrimType>(), true));
 
   // vector rule
-  if (ret->dtype.is_scalable_or_fixed_length_vector()) {
+  if (IsVectorExpr(ret.get())) {
     TVM_TRY_REWRITE(broadcast(x, lanes) == broadcast(y, lanes), broadcast(x == y, lanes));
   }
 
-  if (IsIndexType(ret->a.dtype())) {
+  if (IsIndexTypedExpr(ret->a)) {
     CompareResult result = TryCompare(ret->a, ret->b);
     if (result == CompareResult::kEQ) {
-      return make_const(ret->dtype, true);
+      return MakeConst(ret->ty.as_or_throw<PrimType>(), true);
     } else if (result == CompareResult::kNE || result == CompareResult::kGT ||
                result == CompareResult::kLT) {
-      return make_const(ret->dtype, false);
+      return MakeConst(ret->ty.as_or_throw<PrimType>(), false);
     }
     TVM_TRY_REWRITE(c1 == x, x == c1);
 
@@ -1719,20 +1865,20 @@ PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(EQ ret) {
   return ret;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const NENode* op) {
-  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op);
-  op = ret.as<NENode>();
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::NENode* op) {
+  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<PrimExpr>();
+  op = ret.as<prim::NENode>();
 
-  if (auto const_res = TryConstFold<NE>(op->a, op->b)) return const_res.value();
+  if (auto const_res = TryConstFold<prim::NE>(op->a, op->b)) return const_res.value();
   if (auto match = TryMatchLiteralConstraint(ret)) return match.value();
 
-  if (IsIndexType(op->a.dtype())) {
+  if (IsIndexTypedExpr(op->a)) {
     CompareResult result = TryCompare(op->a, op->b);
     if (result == CompareResult::kNE || result == CompareResult::kGT ||
         result == CompareResult::kLT) {
-      return make_const(op->dtype, true);
+      return MakeConst(op->ty.as_or_throw<PrimType>(), true);
     } else if (result == CompareResult::kEQ) {
-      return make_const(op->dtype, false);
+      return MakeConst(op->ty.as_or_throw<PrimType>(), false);
     } else if (result == CompareResult::kGE) {
       // Known: a >= b
       //
@@ -1740,7 +1886,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const NENode* op) {
       // (a < b) or (b < a)
       // False or (b < a)
       // b < a
-      return ApplyRewriteRules(LT(op->b, op->a));
+      return ApplyRewriteRules(prim::LT(op->b, op->a));
     } else if (result == CompareResult::kLE) {
       // Known: a <= b
       //
@@ -1748,19 +1894,19 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const NENode* op) {
       // (a < b) or (b < a)
       // (a < b) or False
       // a < b
-      return ApplyRewriteRules(LT(op->a, op->b));
+      return ApplyRewriteRules(prim::LT(op->a, op->b));
     }
   }
 
-  return ApplyRewriteRules(Not(ApplyRewriteRules(EQ(op->a, op->b))));
+  return ApplyRewriteRules(prim::Not(ApplyRewriteRules(prim::EQ(op->a, op->b))));
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const LENode* op) {
-  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op);
-  op = ret.as<LENode>();
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::LENode* op) {
+  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<PrimExpr>();
+  op = ret.as<prim::LENode>();
   TVM_FFI_ICHECK(op);
 
-  if (auto const_res = TryConstFold<LE>(op->a, op->b)) return const_res.value();
+  if (auto const_res = TryConstFold<prim::LE>(op->a, op->b)) return const_res.value();
   if (auto match = TryMatchLiteralConstraint(ret)) return match.value();
 
   // Check for applicable rewrites before attempting to prove/disprove
@@ -1768,15 +1914,15 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const LENode* op) {
   // simplifies to (ceildiv(A,B)<=x) when (A%B!=0).  Performing the
   // TryCompare first would simplify to the equivalent
   // (floordiv(A,B)<x) in these cases instead.
-  ret = ApplyRewriteRules(Not(ApplyRewriteRules(LT(op->b, op->a))));
+  ret = ApplyRewriteRules(prim::Not(ApplyRewriteRules(prim::LT(op->b, op->a))));
 
-  if (auto op = ret.as<LENode>(); op && IsIndexType(op->a.dtype())) {
+  if (auto op = ret.as<prim::LENode>(); op && IsIndexTypedExpr(op->a)) {
     CompareResult result = TryCompare(op->a, op->b);
     if (result == CompareResult::kLE || result == CompareResult::kLT ||
         result == CompareResult::kEQ) {
-      return make_const(op->dtype, true);
+      return MakeConst(op->ty.as_or_throw<PrimType>(), true);
     } else if (result == CompareResult::kGT) {
-      return make_const(op->dtype, false);
+      return MakeConst(op->ty.as_or_throw<PrimType>(), false);
     } else if (result == CompareResult::kNE) {
       // Known: a != b
       //
@@ -1784,7 +1930,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const LENode* op) {
       // (a < b) or (a == b)
       // (a < b) or False
       // a < b
-      return ApplyRewriteRules(LT(op->a, op->b));
+      return ApplyRewriteRules(prim::LT(op->a, op->b));
     } else if (result == CompareResult::kGE) {
       // Known: a >= b
       //
@@ -1792,32 +1938,32 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const LENode* op) {
       // (a < b) or (a == b)
       // False or (a == b)
       // a == b
-      return ApplyRewriteRules(EQ(op->a, op->b));
+      return ApplyRewriteRules(prim::EQ(op->a, op->b));
     }
   }
 
   return ret;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const GTNode* op) {
-  return this->VisitExpr(op->b < op->a);
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::GTNode* op) {
+  return this->VisitPrimExpr(op->b < op->a);
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const GENode* op) {
-  return this->VisitExpr(op->b <= op->a);
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::GENode* op) {
+  return this->VisitPrimExpr(op->b <= op->a);
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const LTNode* op) {
-  LT node = Downcast<LT>(IRMutatorWithAnalyzer::VisitExpr_(op));
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::LTNode* op) {
+  prim::LT node = IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<prim::LT>();
   op = node.get();
 
-  if (auto const_res = TryConstFold<LT>(op->a, op->b)) return const_res.value();
+  if (auto const_res = TryConstFold<prim::LT>(op->a, op->b)) return const_res.value();
   if (auto match = TryMatchLiteralConstraint(node)) return match.value();
 
   return ApplyRewriteRules(node);
 }
 
-PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(LT ret) {
+PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(prim::LT ret) {
   // Pattern var to match any expression
   PVar<PrimExpr> x, y, z, s1, s2;
   // Pattern var match IntImm
@@ -1825,19 +1971,19 @@ PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(LT ret) {
   PVar<PrimExpr> lanes;
 
   // vector rule
-  if (ret->dtype.is_scalable_or_fixed_length_vector()) {
+  if (IsVectorExpr(ret.get())) {
     TVM_TRY_REWRITE(broadcast(x, lanes) < broadcast(y, lanes), broadcast(x < y, lanes));
     TVM_TRY_REWRITE(ramp(x, s1, lanes) < ramp(y, s1, lanes), broadcast(x < y, lanes));
   }
 
-  if (IsIndexType(ret->a.dtype())) {
+  if (IsIndexTypedExpr(ret->a)) {
     CompareResult result = TryCompare(ret->a, ret->b);
     if (result == CompareResult::kLT) {
-      return make_const(ret->dtype, true);
+      return MakeConst(ret->ty.as_or_throw<PrimType>(), true);
     }
     if (result == CompareResult::kEQ || result == CompareResult::kGT ||
         result == CompareResult::kGE) {
-      return make_const(ret->dtype, false);
+      return MakeConst(ret->ty.as_or_throw<PrimType>(), false);
     }
 
     // clang-format off
@@ -1955,9 +2101,9 @@ PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(LT ret) {
       } else if (diff == 1) {
         return lhs <= rhs;
       } else if (diff < 0 && rhs_offset != 0) {
-        return lhs + make_const(lhs.dtype(), -diff) < rhs;
+        return lhs + IntImm(lhs.ty(), -diff) < rhs;
       } else if (diff > 0 && lhs_offset != 0) {
-        return lhs < rhs + make_const(rhs.dtype(), diff);
+        return lhs < rhs + IntImm(rhs.ty(), diff);
       }
 
       return std::nullopt;
@@ -1980,19 +2126,19 @@ PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(LT ret) {
   return ret;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const NotNode* op) {
-  Not ret = Downcast<Not>(IRMutatorWithAnalyzer::VisitExpr_(op));
-  if (auto const_res = TryConstFold<Not>(ret->a)) return const_res.value();
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::NotNode* op) {
+  prim::Not ret = IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<prim::Not>();
+  if (auto const_res = TryConstFold<prim::Not>(ret->a)) return const_res.value();
   if (auto match = TryMatchLiteralConstraint(ret)) return match.value();
 
   return ApplyRewriteRules(ret);
 }
 
-PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(Not ret) {
+PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(prim::Not ret) {
   // Pattern var to match any expression
   PVar<PrimExpr> x, y;
   PVar<PrimExpr> lanes;
-  if (ret->dtype.is_scalable_or_fixed_length_vector()) {
+  if (IsVectorExpr(ret.get())) {
     TVM_TRY_REWRITE(!broadcast(x, lanes), broadcast(!x, lanes));
   }
 
@@ -2008,11 +2154,11 @@ PrimExpr RewriteSimplifier::Impl::ApplyRewriteRules(Not ret) {
   return ret;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const AndNode* op) {
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::AndNode* op) {
   PrimExpr ret = [&]() -> PrimExpr {
     // If this extension isn't enabled, just delegate out.
     if (!(enabled_extensions_ & kApplyConstraintsToBooleanBranches)) {
-      return IRMutatorWithAnalyzer::VisitExpr_(op);
+      return IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<PrimExpr>();
     }
 
     PrimExpr a = op->a;
@@ -2030,7 +2176,7 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const AndNode* op) {
       const PrimExpr& constraint = (i % 2 == 0) ? b : a;
 
       With<ConstraintContext> context(analyzer_, constraint);
-      PrimExpr updated = VisitExpr(to_update);
+      PrimExpr updated = VisitPrimExpr(to_update);
 
       if (!to_update.same_as(updated)) {
         to_update = updated;
@@ -2049,13 +2195,13 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const AndNode* op) {
     if (a.same_as(op->a) && b.same_as(op->b)) {
       return ffi::GetRef<PrimExpr>(op);
     } else {
-      return And(a, b);
+      return prim::And(a, b);
     }
   }();
 
-  op = ret.as<AndNode>();
+  op = ret.as<prim::AndNode>();
 
-  if (auto const_res = TryConstFold<And>(op->a, op->b)) return const_res.value();
+  if (auto const_res = TryConstFold<prim::And>(op->a, op->b)) return const_res.value();
   if (auto match = TryMatchLiteralConstraint(ret)) return match.value();
   if ((enabled_extensions_ & RewriteSimplifier::kConvertBooleanToAndOfOrs) &&
       !recursively_visiting_boolean_) {
@@ -2068,11 +2214,11 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const AndNode* op) {
   PVar<IntImm> c1, c2, c3;
   PVar<PrimExpr> lanes;
 
-  if (op->dtype.is_scalable_or_fixed_length_vector()) {
+  if (IsVectorExpr(op)) {
     TVM_TRY_REWRITE(broadcast(x, lanes) && broadcast(y, lanes), broadcast(x && y, lanes));
   }
 
-  auto cfalse = PConst<PrimExpr>(make_const(op->dtype, false));
+  auto cfalse = PConst<PrimExpr>(MakeConst(op->ty.as_or_throw<PrimType>(), false));
   TVM_TRY_REWRITE(x == y && x != y, cfalse);
   TVM_TRY_REWRITE(x != y && x == y, cfalse);
   TVM_TRY_REWRITE(x && !x, cfalse);
@@ -2155,13 +2301,13 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const AndNode* op) {
   return ret;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const OrNode* op) {
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::OrNode* op) {
   PrimExpr orig = ffi::GetRef<PrimExpr>(op);
 
   PrimExpr ret = [&]() -> PrimExpr {
     // If this extension isn't enabled, just delegate out.
     if (!(enabled_extensions_ & kApplyConstraintsToBooleanBranches)) {
-      return IRMutatorWithAnalyzer::VisitExpr_(op);
+      return IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<PrimExpr>();
     }
 
     PrimExpr a = op->a;
@@ -2178,8 +2324,8 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const OrNode* op) {
       PrimExpr& to_update = (i % 2 == 0) ? a : b;
       const PrimExpr& constraint = (i % 2 == 0) ? b : a;
 
-      With<ConstraintContext> context(analyzer_, NormalizeBooleanOperators(Not(constraint)));
-      PrimExpr updated = VisitExpr(to_update);
+      With<ConstraintContext> context(analyzer_, NormalizeBooleanOperators(prim::Not(constraint)));
+      PrimExpr updated = VisitPrimExpr(to_update);
 
       if (!to_update.same_as(updated)) {
         to_update = updated;
@@ -2198,12 +2344,12 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const OrNode* op) {
     if (a.same_as(op->a) && b.same_as(op->b)) {
       return ffi::GetRef<PrimExpr>(op);
     } else {
-      return Or(a, b);
+      return prim::Or(a, b);
     }
   }();
 
-  op = ret.as<OrNode>();
-  if (auto const_res = TryConstFold<Or>(op->a, op->b)) return const_res.value();
+  op = ret.as<prim::OrNode>();
+  if (auto const_res = TryConstFold<prim::Or>(op->a, op->b)) return const_res.value();
   if (auto match = TryMatchLiteralConstraint(ret)) return match.value();
   if ((enabled_extensions_ & RewriteSimplifier::kConvertBooleanToAndOfOrs) &&
       !recursively_visiting_boolean_) {
@@ -2216,11 +2362,11 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const OrNode* op) {
   PVar<IntImm> c1, c2;
   PVar<PrimExpr> lanes;
 
-  if (op->dtype.is_scalable_or_fixed_length_vector()) {
+  if (IsVectorExpr(op)) {
     TVM_TRY_REWRITE(broadcast(x, lanes) || broadcast(y, lanes), broadcast(x || y, lanes));
   }
 
-  auto ctrue = PConst<PrimExpr>(make_const(op->dtype, true));
+  auto ctrue = PConst<PrimExpr>(MakeConst(op->ty.as_or_throw<PrimType>(), true));
 
   TVM_TRY_REWRITE(x == y || x != y, ctrue);
   TVM_TRY_REWRITE(x != y || x == y, ctrue);
@@ -2255,9 +2401,9 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const OrNode* op) {
   return ret;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const SelectNode* op) {
-  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op);
-  op = ret.as<SelectNode>();
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::SelectNode* op) {
+  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<PrimExpr>();
+  op = ret.as<prim::SelectNode>();
   if (op == nullptr) return ret;
   // Pattern var to match any expression
   PVar<PrimExpr> x, y;
@@ -2265,79 +2411,93 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const SelectNode* op) {
   return ret;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const CallNode* op) {
+Expr RewriteSimplifier::Impl::VisitExpr_(const CallNode* op) {
   // add condition context to if_then_else
-  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op);
+  Expr expr = IRMutatorWithAnalyzer::VisitExpr_(op);
+  auto opt_ret = expr.as<PrimExpr>();
+  if (!opt_ret) {
+    return expr;
+  }
+  PrimExpr ret = opt_ret.value();
   op = ret.as<CallNode>();
   if (op == nullptr) return ret;
 
-  if (op->op.same_as(tirx::builtin::likely()) && is_const_int(op->args[0])) {
-    return op->args[0];
-  } else if (op->op.same_as(tirx::builtin::shift_right())) {
+  if (op->op.same_as(prim::builtin::likely()) &&
+      is_const_int(op->args[0].as_or_throw<PrimExpr>())) {
+    return op->args[0].as_or_throw<PrimExpr>();
+  } else if (op->op.same_as(prim::builtin::shift_right())) {
     if (op->args[0].as<IntImmNode>() && op->args[1].as<IntImmNode>()) {
       // the operator overload will eagerly constant fold.
-      return op->args[0] >> op->args[1];
+      return op->args[0].as_or_throw<PrimExpr>() >> op->args[1].as_or_throw<PrimExpr>();
     }
-  } else if (op->op.same_as(tirx::builtin::shift_left())) {
+  } else if (op->op.same_as(prim::builtin::shift_left())) {
     if (op->args[0].as<IntImmNode>() && op->args[1].as<IntImmNode>()) {
       // the operator overload will eagerly constant fold.
-      return op->args[0] << op->args[1];
+      return op->args[0].as_or_throw<PrimExpr>() << op->args[1].as_or_throw<PrimExpr>();
     }
-  } else if (op->op.same_as(Op::Get("tirx.ceil"))) {
-    PrimExpr ceil_arg = op->args[0];
+  }
+  static const Op& ceil_op = Op::Get("tirx.ceil");
+  static const Op& log2_op = Op::Get("tirx.log2");
+  static const Op& clz_op = Op::Get("tirx.clz");
+  PrimType ret_ty = op->ty.as_or_throw<PrimType>();
+  if (op->op.same_as(ceil_op)) {
+    PrimExpr ceil_arg = op->args[0].as_or_throw<PrimExpr>();
     if (auto arg_int = op->args[0].as<IntImmNode>()) {
-      return cast(op->dtype, IntImm(arg_int->dtype, arg_int->value));
+      return cast(ret_ty, IntImm(arg_int->ty.as_or_throw<PrimType>(), arg_int->value));
     } else if (auto arg_float = ceil_arg.as<FloatImmNode>()) {
-      return cast(op->dtype, FloatImm(arg_float->dtype, std::ceil(arg_float->value)));
+      return cast(ret_ty,
+                  FloatImm(arg_float->ty.as_or_throw<PrimType>(), std::ceil(arg_float->value)));
     } else if (auto arg_call = ceil_arg.as<CallNode>()) {
       // ceil(log2(cast(n,"float64"))) is used as the implementation of
       // topi.math.ceil_log2, and appears in iteration bounds.
-      if (arg_call->op.same_as(Op::Get("tirx.log2"))) {
-        PrimExpr log_arg = arg_call->args[0];
+      if (arg_call->op.same_as(log2_op)) {
+        PrimExpr log_arg = arg_call->args[0].as_or_throw<PrimExpr>();
         if (auto as_float = log_arg.as<FloatImmNode>()) {
           // ceil(log2(n)) can be simplified, and should produce the
           // same integer result regardless of the target's rounding
           // conventions.
-          return FloatImm(op->dtype, std::ceil(std::log2(as_float->value)));
+          return FloatImm(ret_ty, std::ceil(std::log2(as_float->value)));
         }
       }
     }
-  } else if (op->op.same_as(Op::Get("tirx.clz"))) {
+  } else if (op->op.same_as(clz_op)) {
     if (const auto* arg_int = op->args[0].as<IntImmNode>()) {
-      int bits = arg_int->dtype.bits();
-      if (arg_int->value == 0) return make_const(op->dtype, bits);
+      int bits = arg_int->ty.as_or_throw<PrimType>().bits();
+      if (arg_int->value == 0) return IntImm(ret_ty, bits);
       for (int i = bits - 1; i >= 0; --i) {
         if ((int64_t(1) << i) & arg_int->value) {
-          return IntImm(op->dtype, bits - i - 1);
+          return IntImm(ret_ty, bits - i - 1);
         }
       }
       TVM_FFI_THROW(InternalError) << "Should not reach here";
     }
   }
 
-  if (op->op.same_as(tirx::builtin::likely())) {
+  if (op->op.same_as(prim::builtin::likely())) {
     // Cases such as for (i, 0, bound) {if (likely(iter_var < bound)) { .. } }
-    if (auto match = TryMatchLiteralConstraint(op->args[0])) {
+    if (auto match = TryMatchLiteralConstraint(op->args[0].as_or_throw<PrimExpr>())) {
       return match.value();
     }
   }
 
-  if (op->op.same_as(tirx::builtin::if_then_else())) {
+  if (op->op.same_as(prim::builtin::if_then_else())) {
     // Simplify nested if_then_else
     // if (cond) { if (inner_cond) { inner_then_expr } else { inner_else_expr } } else { else_expr }
     // => if (cond && inner_cond) { inner_then_expr } else { else_expr }
-    const PrimExpr& cond = op->args[0];
-    const PrimExpr& then_expr = op->args[1];
-    const PrimExpr& else_expr = op->args[2];
+    PrimExpr cond = op->args[0].as_or_throw<PrimExpr>();
+    PrimExpr then_expr = op->args[1].as_or_throw<PrimExpr>();
+    PrimExpr else_expr = op->args[2].as_or_throw<PrimExpr>();
     const CallNode* inner_call = then_expr.as<CallNode>();
-    if (inner_call != nullptr && inner_call->op.same_as(tirx::builtin::if_then_else())) {
-      const PrimExpr& inner_cond = inner_call->args[0];
-      const PrimExpr& inner_then_expr = inner_call->args[1];
-      const PrimExpr& inner_else_expr = inner_call->args[2];
+    if (inner_call != nullptr && inner_call->op.same_as(prim::builtin::if_then_else())) {
+      PrimExpr inner_cond = inner_call->args[0].as_or_throw<PrimExpr>();
+      PrimExpr inner_then_expr = inner_call->args[1].as_or_throw<PrimExpr>();
+      PrimExpr inner_else_expr = inner_call->args[2].as_or_throw<PrimExpr>();
       // Only check constant cases to avoid recursion
       if (is_const_number(inner_else_expr) && is_const_number(else_expr) &&
           analyzer_->CanProve(inner_else_expr == else_expr)) {
-        return if_then_else(cond && inner_cond, inner_then_expr, else_expr);
+        return Call(ret_ty, op->op, {cond && inner_cond, inner_then_expr, else_expr}, op->attrs, {},
+                    op->span)
+            .as_or_throw<PrimExpr>();
       }
     }
   }
@@ -2345,10 +2505,14 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const CallNode* op) {
   return ret;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const VarNode* op) {
+Expr RewriteSimplifier::Impl::VisitExpr_(const VarNode* op) {
   Var var = ffi::GetRef<Var>(op);
-  if (op->dtype == DataType::Bool()) {
-    if (auto match = TryMatchLiteralConstraint(var)) {
+  auto prim_var = var.as<PrimVar>();
+  if (!prim_var) return var;
+  PrimType op_ty = prim_var.value().ty();
+  if (op_ty.MatchesElementType(DLDataTypeCode::kDLBool, 8) && !op_ty.IsScalableVector() &&
+      !op_ty.IsFixedLengthVector()) {
+    if (auto match = TryMatchLiteralConstraint(prim_var.value())) {
       return match.value();
     }
   }
@@ -2357,36 +2521,36 @@ PrimExpr RewriteSimplifier::Impl::VisitExpr_(const VarNode* op) {
   if (it != var_map_.end()) {
     return it->second;
   }
-  return ffi::GetRef<PrimExpr>(op);
+  return ffi::GetRef<Var>(op);
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const CastNode* op) {
-  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op);
-  op = ret.as<CastNode>();
-  return cast(op->dtype, op->value);
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::CastNode* op) {
+  PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op).as_or_throw<PrimExpr>();
+  op = ret.as<prim::CastNode>();
+  return cast(ret.ty(), op->value);
 }
 
-bool RewriteSimplifier::Impl::CanInlineLet(const LetNode* op) {
+bool RewriteSimplifier::Impl::CanInlineLet(const prim::LetNode* op) {
   // Only inline trivial bindings to avoid deep expression explosion
   // when we need let to construct complicated expressions.
   if (is_const_number(op->value)) return true;
-  if (op->value.as<VarNode>()) return true;
+  if (op->value.as<PrimVar>()) return true;
   return false;
 }
 
-PrimExpr RewriteSimplifier::Impl::VisitExpr_(const LetNode* op) {
-  PrimExpr value = this->VisitExpr(op->value);
+Expr RewriteSimplifier::Impl::VisitExpr_(const prim::LetNode* op) {
+  PrimExpr value = this->VisitPrimExpr(op->value);
   if (CanInlineLet(op)) {
     // it is fine to discard the let binding
     // because the value will always be inlined in the simplifier.
     analyzer_->Bind(op->var, value);
-    return this->VisitExpr(op->body);
+    return this->VisitPrimExpr(op->body);
   }
-  PrimExpr body = this->VisitExpr(op->body);
+  PrimExpr body = this->VisitPrimExpr(op->body);
   if (value.same_as(op->value) && body.same_as(op->body)) {
     return ffi::GetRef<PrimExpr>(op);
   } else {
-    return Let(op->var, value, body);
+    return prim::Let(op->var, value, body);
   }
 }
 
@@ -2395,7 +2559,7 @@ PrimExpr RewriteSimplifier::operator()(const PrimExpr& expr) {
   PrimExpr res = expr;
   int max_iter = 2;
   for (int i = 0; i < max_iter; ++i) {
-    PrimExpr new_expr = impl_->operator()(res);
+    PrimExpr new_expr = impl_->VisitPrimExpr(res);
     if (new_expr.same_as(res)) return res;
     res = new_expr;
   }
@@ -2406,8 +2570,9 @@ void RewriteSimplifier::Update(const Var& var, const PrimExpr& info, bool allow_
   impl_->Update(var, info, allow_override);
 }
 
-std::function<void()> RewriteSimplifier::EnterConstraint(const PrimExpr& constraint) {
-  return impl_->EnterConstraint(constraint);
+std::function<void()> RewriteSimplifier::EnterConstraint(const PrimExpr& constraint,
+                                                         bool is_assume) {
+  return impl_->EnterConstraint(constraint, is_assume);
 }
 
 void RewriteSimplifier::SetEnabledExtensions(Extension flags) {
@@ -2425,9 +2590,11 @@ void RewriteSimplifier::SetMaximumRewriteSteps(int64_t maximum) {
   impl_->SetMaximumRewriteSteps(maximum);
 }
 
-RewriteSimplifier::RewriteSimplifier(Analyzer* parent) : impl_(new Impl(parent)) {}
+RewriteSimplifier::RewriteSimplifier(AnalyzerObj* parent) : impl_(new Impl(parent)) {}
 
 RewriteSimplifier::~RewriteSimplifier() { delete impl_; }
+
+void RewriteSimplifier::CopyFrom(const RewriteSimplifier& other) { impl_->CopyFrom(*other.impl_); }
 
 // Pattern A (RM): auto-default repr from reflection.
 

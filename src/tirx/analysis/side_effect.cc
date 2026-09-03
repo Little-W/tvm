@@ -22,8 +22,9 @@
  * \brief side effect analysis
  */
 #include <tvm/ir/op.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/te/tensor.h>
 #include <tvm/tirx/analysis.h>
-#include <tvm/tirx/expr.h>
 #include <tvm/tirx/expr_functor.h>
 #include <tvm/tirx/op_attr_types.h>
 
@@ -32,12 +33,12 @@ namespace tirx {
 
 class ExprSideEffect : public ExprVisitor {
  public:
-  void VisitExpr(const PrimExpr& e) final {
+  void VisitExpr(const Expr& e) final {
     if (kind_ == CallEffectKind::kUpdateState) return;
     ExprVisitor::VisitExpr(e);
   }
 
-  void VisitExpr_(const BufferLoadNode* op) final {
+  void VisitExpr_(const TensorLoadNode* op) final {
     this->UpdateEffect(CallEffectKind::kReadState);
     ExprVisitor::VisitExpr_(op);
   }
@@ -45,8 +46,10 @@ class ExprSideEffect : public ExprVisitor {
   void VisitExpr_(const CallNode* op) final {
     static auto op_call_effect = Op::GetAttrMap<TCallEffectKind>("TCallEffectKind");
 
-    if (auto opt = op->op.as<Op>()) {
-      this->UpdateEffect(static_cast<CallEffectKind>(op_call_effect[opt.value()]->value));
+    if (te::IsTensorLoad(ffi::GetRef<Call>(op))) {
+      this->UpdateEffect(CallEffectKind::kReadState);
+    } else if (auto opt = op->op.as<Op>()) {
+      this->UpdateEffect(static_cast<CallEffectKind>(op_call_effect[opt.value()]));
     } else {
       this->UpdateEffect(CallEffectKind::kOpaque);
     }

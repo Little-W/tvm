@@ -34,7 +34,6 @@
 #include <tvm/ir/global_info.h>
 #include <tvm/ir/source_map.h>
 #include <tvm/ir/type.h>
-#include <tvm/script/printer/config.h>
 
 #include <string>
 #include <unordered_map>
@@ -86,7 +85,7 @@ class IRModuleNode : public ffi::Object {
    * \code
    *
    *  void GetAttrExample(const IRModule& mod) {
-   *    auto value = f->GetAttr<Integer>("AttrKey", 0);
+   *    auto value = f->GetAttr<int64_t>("AttrKey", 0);
    *  }
    *
    * \endcode
@@ -241,8 +240,6 @@ class IRModuleNode : public ffi::Object {
    */
   TVM_DLL std::unordered_set<ffi::String> Imports() const;
 
-  TVM_OBJECT_ENABLE_SCRIPT_PRINTER();
-
   static constexpr TVMFFISEqHashKind _type_s_eq_hash_kind = kTVMFFISEqHashKindTreeNode;
 
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("ir.IRModule", IRModuleNode, ffi::Object);
@@ -290,7 +287,7 @@ class IRModule : public ffi::ObjectRef {
    * \brief As for \p FromExprInContext, but assuming \p expr is bound to 'main' and no
    * imports.
    */
-  TVM_DLL static IRModule FromExpr(const RelaxExpr& expr,
+  TVM_DLL static IRModule FromExpr(const Expr& expr,
                                    const ffi::Map<GlobalVar, BaseFunc>& global_funcs = {});
 
   /*!

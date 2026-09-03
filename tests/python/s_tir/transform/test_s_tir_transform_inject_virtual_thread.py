@@ -29,7 +29,7 @@ def test_vthread():
 
     @I.ir_module
     class Module:
-        @T.prim_func
+        @T.prim_func(s_tir=True)
         def main(A: T.handle("float32"), C: T.handle("float32")):
             A_buf = T.decl_buffer((n * nthread,), "float32", data=A)
             C_buf = T.decl_buffer((n * nthread,), "float32", data=C)
@@ -62,7 +62,7 @@ def test_vthread():
 
     tvm.tirx.stmt_functor.post_order_visit(stmt.body, find_allocates)
     assert len(allocates) == 1
-    assert list(allocates[0].buffer.shape) == [B_expected_alloc]
+    assert list(allocates[0].buffer.ty.shape) == [B_expected_alloc]
 
 
 def test_vthread_extern():
@@ -73,7 +73,7 @@ def test_vthread_extern():
 
     @I.ir_module
     class Module:
-        @T.prim_func
+        @T.prim_func(s_tir=True)
         def main():
             T.func_attr({"global_symbol": "main"})
             for i in range(n):
@@ -112,7 +112,7 @@ def test_vthread_extern():
     tvm.tirx.stmt_functor.post_order_visit(stmt.body, find_allocates)
     assert len(allocates) == 3
     # Check that we have the expected extents (order may vary)
-    extents = sorted([int(a.buffer.shape[0]) for a in allocates])
+    extents = sorted([int(a.buffer.ty.shape[0]) for a in allocates])
     assert extents == sorted([A_expected_alloc, A_expected_alloc, C_expected_alloc])
 
 
@@ -122,7 +122,7 @@ def test_vthread_if_then_else():
 
     @I.ir_module
     class Module:
-        @T.prim_func
+        @T.prim_func(s_tir=True)
         def main(A: T.handle("float32")):
             T.func_attr({"global_symbol": "main"})
             A_buf = T.decl_buffer((100 * nthread,), "float32", data=A)
@@ -160,23 +160,22 @@ def test_vthread_simplified():
     not need to each simplify the indices.
     """
 
-    @T.prim_func
+    @T.prim_func(s_tir=True)
     def before_func():
         vthread = T.env_thread("vthread")
         T.launch_thread(vthread, 4)
         B = T.alloc_buffer((4,), "int32", scope="shared")
-        B[0:4] = T.broadcast(vthread, 4)
+        B[T.ramp(0, 1, 4)] = T.broadcast(vthread, 4)
 
-    @T.prim_func(check_well_formed=False)
+    @T.prim_func(s_tir=True)
     def expected_func():
         B = T.alloc_buffer((16,), "int32", scope="shared")
-        B_1 = T.Buffer([16], "int32", data=B.data, scope="shared")
         # The indices for B should each be a single Ramp node, and
         # should not be the sum of a Ramp and Broadcast node.
-        B_1[T.Mul(0, 4) : T.Mul(0, 4) + 4] = T.broadcast(0, 4)
-        B_1[T.Mul(1, 4) : T.Mul(1, 4) + 4] = T.broadcast(1, 4)
-        B_1[T.Mul(2, 4) : T.Mul(2, 4) + 4] = T.broadcast(2, 4)
-        B_1[T.Mul(3, 4) : T.Mul(3, 4) + 4] = T.broadcast(3, 4)
+        B[T.ramp(T.Mul(0, 4), 1, 4)] = T.broadcast(0, 4)
+        B[T.ramp(T.Mul(1, 4), 1, 4)] = T.broadcast(1, 4)
+        B[T.ramp(T.Mul(2, 4), 1, 4)] = T.broadcast(2, 4)
+        B[T.ramp(T.Mul(3, 4), 1, 4)] = T.broadcast(3, 4)
 
     before_mod = tvm.IRModule.from_expr(before_func.with_attr("global_symbol", "main"))
     after_mod = tvm.s_tir.transform.InjectVirtualThread()(before_mod)
@@ -188,12 +187,12 @@ def test_vthread_simplified():
 def test_vthread_vectorized():
     """Use of vthread is compatible with vector allocations"""
 
-    @T.prim_func
+    @T.prim_func(s_tir=True)
     def before_func():
         vthread = T.env_thread("vthread")
         T.launch_thread(vthread, 4)
         B = T.alloc_buffer((4,), "int32", scope="shared")
-        B[0:4] = T.broadcast(vthread, 4)
+        B[T.ramp(0, 1, 4)] = T.broadcast(vthread, 4)
 
     before_mod = tvm.IRModule.from_expr(before_func.with_attr("global_symbol", "main"))
     intermediate_mod = tvm.s_tir.transform.InjectVirtualThread()(before_mod)
@@ -205,13 +204,48 @@ def test_vthread_vectorized():
 
     def visitor(op):
         nonlocal allocate_node
-        if isinstance(op, tvm.tirx.AllocBuffer) and "shared" in str(op.buffer.data.type_annotation):
+        if isinstance(op, tvm.tirx.AllocBuffer) and "shared" in str(op.buffer.data.ty):
             allocate_node = op
 
     tvm.tirx.stmt_functor.post_order_visit(after_func.body, visitor)
     assert allocate_node is not None
-    assert list(allocate_node.buffer.shape) == [4]
-    assert allocate_node.buffer.dtype == "int32x4"
+    assert list(allocate_node.buffer.ty.shape) == [4]
+    assert allocate_node.buffer.ty.dtype == "int32x4"
+
+
+def test_vthread_rewrites_masked_accesses():
+    @T.prim_func(s_tir=True)
+    def before_func():
+        vthread = T.env_thread("vthread")
+        T.launch_thread(vthread, 2)
+        B = T.alloc_buffer((4,), "float32", scope="shared")
+        mask = T.meta_var(T.Broadcast(T.bool(True), 4))
+        loaded = T.meta_var(T.masked_load("float32x4", B, T.Ramp(0, 1, 4), mask))
+        value = T.meta_var(loaded + T.Broadcast(T.Cast("float32", vthread), 4))
+        T.masked_store(B, value, T.Ramp(0, 1, 4), mask)
+
+    after = tvm.s_tir.transform.InjectVirtualThread()(
+        tvm.IRModule.from_expr(before_func.with_attr("global_symbol", "main"))
+    )["main"]
+    masked_calls = []
+
+    def visitor(node):
+        if isinstance(node, tvm.ir.Call) and node.op.name in {
+            "tirx.masked_load",
+            "tirx.masked_store",
+        }:
+            masked_calls.append(node)
+
+    tvm.tirx.stmt_functor.post_order_visit(after.body, visitor)
+    assert len(masked_calls) == 4
+    assert all(list(call.args[0].ty.shape) == [8] for call in masked_calls)
+    analyzer = tvm.arith.Analyzer()
+    assert sorted(int(analyzer.simplify(call.args[-2].base)) for call in masked_calls) == [
+        0,
+        0,
+        4,
+        4,
+    ]
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 namespace meta_schedule {
 
 void PyMutatorNode::InitializeWithTuneContext(const TuneContext& context) {
@@ -44,39 +45,37 @@ Mutator PyMutatorNode::Clone() const {
 Mutator Mutator::PyMutator(
     PyMutatorNode::FInitializeWithTuneContext f_initialize_with_tune_context,  //
     PyMutatorNode::FApply f_apply,                                             //
-    PyMutatorNode::FClone f_clone,                                             //
-    PyMutatorNode::FAsString f_as_string) {
+    PyMutatorNode::FClone f_clone) {
   ffi::ObjectPtr<PyMutatorNode> n = ffi::make_object<PyMutatorNode>();
   n->f_initialize_with_tune_context = std::move(f_initialize_with_tune_context);
   n->f_apply = std::move(f_apply);
   n->f_clone = std::move(f_clone);
-  n->f_as_string = std::move(f_as_string);
   return Mutator(n);
 }
 
 ffi::Map<Mutator, FloatImm> Mutator::DefaultLLVM() {
   return ffi::Map<Mutator, FloatImm>{
-      {Mutator::MutateTileSize(), FloatImm(DataType::Float(64), 0.9)},
-      {Mutator::MutateComputeLocation(), FloatImm(DataType::Float(64), 0.05)},
-      {Mutator::MutateUnroll(), FloatImm(DataType::Float(64), 0.03)},
-      {Mutator::MutateParallel(/*max_jobs_per_core=*/16), FloatImm(DataType::Float(64), 0.02)}};
+      {Mutator::MutateTileSize(), FloatImm(PrimType::Float(64), 0.9)},
+      {Mutator::MutateComputeLocation(), FloatImm(PrimType::Float(64), 0.05)},
+      {Mutator::MutateUnroll(), FloatImm(PrimType::Float(64), 0.03)},
+      {Mutator::MutateParallel(/*max_jobs_per_core=*/16), FloatImm(PrimType::Float(64), 0.02)}};
 }
 
 ffi::Map<Mutator, FloatImm> Mutator::DefaultCUDA() {
   return ffi::Map<Mutator, FloatImm>{
-      {Mutator::MutateTileSize(), FloatImm(DataType::Float(64), 0.9)},
-      {Mutator::MutateUnroll(), FloatImm(DataType::Float(64), 0.08)},
-      {Mutator::MutateThreadBinding(), FloatImm(DataType::Float(64), 0.02)}};
+      {Mutator::MutateTileSize(), FloatImm(PrimType::Float(64), 0.9)},
+      {Mutator::MutateUnroll(), FloatImm(PrimType::Float(64), 0.08)},
+      {Mutator::MutateThreadBinding(), FloatImm(PrimType::Float(64), 0.02)}};
 }
 
 ffi::Map<Mutator, FloatImm> Mutator::DefaultCUDATensorCore() { return Mutator::DefaultCUDA(); }
 
 ffi::Map<Mutator, FloatImm> Mutator::DefaultHexagon() {
   return ffi::Map<Mutator, FloatImm>{
-      {Mutator::MutateTileSize(), FloatImm(DataType::Float(64), 0.9)},
-      {Mutator::MutateComputeLocation(), FloatImm(DataType::Float(64), 0.05)},
-      {Mutator::MutateUnroll(), FloatImm(DataType::Float(64), 0.03)},
-      {Mutator::MutateParallel(/*max_jobs_per_core=*/16), FloatImm(DataType::Float(64), 0.02)}};
+      {Mutator::MutateTileSize(), FloatImm(PrimType::Float(64), 0.9)},
+      {Mutator::MutateComputeLocation(), FloatImm(PrimType::Float(64), 0.05)},
+      {Mutator::MutateUnroll(), FloatImm(PrimType::Float(64), 0.03)},
+      {Mutator::MutateParallel(/*max_jobs_per_core=*/16), FloatImm(PrimType::Float(64), 0.02)}};
 }
 
 // Pattern A (RM): auto-default repr from reflection.

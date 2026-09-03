@@ -16,6 +16,7 @@
 # under the License.
 # ruff: noqa: E501, F841
 
+
 import tvm
 import tvm.testing
 from tvm import relax, topi
@@ -840,7 +841,7 @@ def test_multiple_relax_functions():
 
 
 def test_skip_call_dps_packed():
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
         @R.function
         def main(x: R.Tensor((2, 3), "float32")):
@@ -854,19 +855,19 @@ def test_skip_call_dps_packed():
 
 
 def test_edge_with_call_dps_packed():
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
         @R.function
         def main(x: R.Tensor((2, 3), "float32")):
             cls = Module
             with R.dataflow():
-                a = R.call_tir(cls.exp, (x,), out_sinfo=R.Tensor((2, 3), "float32"))
-                b = R.call_tir(cls.exp, (a,), out_sinfo=R.Tensor((2, 3), "float32"))
-                c = R.call_dps_packed("packed_dps", (a,), out_sinfo=R.Tensor((2, 3), "float32"))
+                a = R.call_tir(cls.exp, (x,), out_ty=R.Tensor((2, 3), "float32"))
+                b = R.call_tir(cls.exp, (a,), out_ty=R.Tensor((2, 3), "float32"))
+                c = R.call_dps_packed("packed_dps", (a,), out_ty=R.Tensor((2, 3), "float32"))
                 R.output(b, c)
             return R.tuple(b, c)
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def exp(A: T.Buffer((2, 3), "float32"), B: T.Buffer((2, 3), "float32")):
             T.evaluate(0)
 
@@ -876,18 +877,18 @@ def test_edge_with_call_dps_packed():
 
 def test_layer_norm_silu():
     # fmt: off
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
         @R.function
         def main(x: R.Tensor((1, 512, 64, 64), "float32"), mean: R.Tensor((64, 64), "float32"), var: R.Tensor((64, 64), "float32")):
             cls = Module
             with R.dataflow():
-                gv0 = R.call_tir(cls.layer_norm, (x, mean, var), out_sinfo=R.Tensor((1, 512, 64, 64), 'float32'))
-                gv1 = R.call_tir(cls.relu, gv0, out_sinfo=R.Tensor((1, 512, 64, 64), "float32"))
+                gv0 = R.call_tir(cls.layer_norm, (x, mean, var), out_ty=R.Tensor((1, 512, 64, 64), 'float32'))
+                gv1 = R.call_tir(cls.relu, gv0, out_ty=R.Tensor((1, 512, 64, 64), "float32"))
                 R.output(gv1)
             return gv1
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def layer_norm(A: T.Buffer((T.int64(1), T.int64(512), T.int64(64), T.int64(64)), "float32"), gamma: T.Buffer((T.int64(64), T.int64(64)), "float32"), beta: T.Buffer((T.int64(64), T.int64(64)), "float32"), T_layer_norm: T.Buffer((T.int64(1), T.int64(512), T.int64(64), T.int64(64)), "float32")):
             rxplaceholder_red_temp_v0 = T.sblock_alloc_buffer([T.int64(64), T.int64(64)], dtype="float32")
             rxplaceholder_red_temp_v1 = T.sblock_alloc_buffer([T.int64(64), T.int64(64)], dtype="float32")
@@ -899,8 +900,8 @@ def test_layer_norm_silu():
                     with T.init():
                         rxplaceholder_red_temp_v0[ax0, ax1] = T.float32(0)
                         rxplaceholder_red_temp_v1[ax0, ax1] = T.float32(0)
-                    v_rxplaceholder_red_temp_v0: T.float32 = rxplaceholder_red_temp_v0[ax0, ax1] + A[ax0, ax1, k2, k3]
-                    v_rxplaceholder_red_temp_v1: T.float32 = rxplaceholder_red_temp_v1[ax0, ax1] + A[ax0, ax1, k2, k3] * A[ax0, ax1, k2, k3]
+                    v_rxplaceholder_red_temp_v0: T.let[T.float32] = rxplaceholder_red_temp_v0[ax0, ax1] + A[ax0, ax1, k2, k3]
+                    v_rxplaceholder_red_temp_v1: T.let[T.float32] = rxplaceholder_red_temp_v1[ax0, ax1] + A[ax0, ax1, k2, k3] * A[ax0, ax1, k2, k3]
                     rxplaceholder_red_temp_v0[ax0, ax1] = v_rxplaceholder_red_temp_v0
                     rxplaceholder_red_temp_v1[ax0, ax1] = v_rxplaceholder_red_temp_v1
             for i0, i1, i2, i3 in T.grid(T.int64(1), T.int64(512), T.int64(64), T.int64(64)):
@@ -910,7 +911,7 @@ def test_layer_norm_silu():
                     T.writes(T_layer_norm[ax0, ax1, ax2, ax3])
                     T_layer_norm[ax0, ax1, ax2, ax3] = (A[ax0, ax1, ax2, ax3] - rxplaceholder_red_temp_v0[ax0, ax1] * T.float32(0.05)) * T.rsqrt(rxplaceholder_red_temp_v1[ax0, ax1] * T.float32(0.05) - rxplaceholder_red_temp_v0[ax0, ax1] * T.float32(0.05) * (rxplaceholder_red_temp_v0[ax0, ax1] * T.float32(0.05)) + T.float32(1e-05), dtype="float32") * gamma[ax2, ax3] + beta[ax2, ax3]
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def relu(A: T.Buffer((T.int64(1), T.int64(512), T.int64(64), T.int64(64)), "float32"), B: T.Buffer((T.int64(1), T.int64(512), T.int64(64), T.int64(64)), "float32")):
             for i0, i1, i2, i3 in T.grid(T.int64(1), T.int64(512), T.int64(64), T.int64(64)):
                 with T.sblock("relu"):
@@ -919,9 +920,9 @@ def test_layer_norm_silu():
                     T.writes(B[v_i0, v_i1, v_i2, v_i3])
                     B[v_i0, v_i1, v_i2, v_i3] = T.max(A[v_i0, v_i1, v_i2, v_i3], T.float32(0))
 
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Expected:
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def layer_norm(A: T.Buffer((T.int64(1), T.int64(512), T.int64(64), T.int64(64)), "float32"), gamma: T.Buffer((T.int64(64), T.int64(64)), "float32"), beta: T.Buffer((T.int64(64), T.int64(64)), "float32"), T_layer_norm: T.Buffer((T.int64(1), T.int64(512), T.int64(64), T.int64(64)), "float32")):
             T.func_attr({"op_pattern": 4})
             # with T.sblock("root"):
@@ -935,8 +936,8 @@ def test_layer_norm_silu():
                     with T.init():
                         rxplaceholder_red_temp_v0[ax0, ax1] = T.float32(0)
                         rxplaceholder_red_temp_v1[ax0, ax1] = T.float32(0)
-                    v_rxplaceholder_red_temp_v0: T.float32 = rxplaceholder_red_temp_v0[ax0, ax1] + A[ax0, ax1, k2, k3]
-                    v_rxplaceholder_red_temp_v1: T.float32 = rxplaceholder_red_temp_v1[ax0, ax1] + A[ax0, ax1, k2, k3] * A[ax0, ax1, k2, k3]
+                    v_rxplaceholder_red_temp_v0: T.let[T.float32] = rxplaceholder_red_temp_v0[ax0, ax1] + A[ax0, ax1, k2, k3]
+                    v_rxplaceholder_red_temp_v1: T.let[T.float32] = rxplaceholder_red_temp_v1[ax0, ax1] + A[ax0, ax1, k2, k3] * A[ax0, ax1, k2, k3]
                     rxplaceholder_red_temp_v0[ax0, ax1] = v_rxplaceholder_red_temp_v0
                     rxplaceholder_red_temp_v1[ax0, ax1] = v_rxplaceholder_red_temp_v1
             for i0, i1, i2, i3 in T.grid(T.int64(1), T.int64(512), T.int64(64), T.int64(64)):
@@ -946,7 +947,7 @@ def test_layer_norm_silu():
                     T.writes(T_layer_norm[ax0, ax1, ax2, ax3])
                     T_layer_norm[ax0, ax1, ax2, ax3] = (A[ax0, ax1, ax2, ax3] - rxplaceholder_red_temp_v0[ax0, ax1] * T.float32(0.050000000000000003)) * T.rsqrt(rxplaceholder_red_temp_v1[ax0, ax1] * T.float32(0.050000000000000003) - rxplaceholder_red_temp_v0[ax0, ax1] * T.float32(0.050000000000000003) * (rxplaceholder_red_temp_v0[ax0, ax1] * T.float32(0.050000000000000003)) + T.float32(1.0000000000000001e-05)) * gamma[ax2, ax3] + beta[ax2, ax3]
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def relu(A: T.Buffer((T.int64(1), T.int64(512), T.int64(64), T.int64(64)), "float32"), B: T.Buffer((T.int64(1), T.int64(512), T.int64(64), T.int64(64)), "float32")):
             T.func_attr({"op_pattern": 0})
             # with T.sblock("root"):
@@ -962,8 +963,8 @@ def test_layer_norm_silu():
             R.func_attr({"Primitive": True})
             cls = Expected
             with R.dataflow():
-                gv0 = R.call_tir(cls.layer_norm, (x, mean, var), out_sinfo=R.Tensor((1, 512, 64, 64), 'float32'))
-                gv = R.call_tir(cls.relu, (gv0,), out_sinfo=R.Tensor((1, 512, 64, 64), dtype="float32"))
+                gv0 = R.call_tir(cls.layer_norm, (x, mean, var), out_ty=R.Tensor((1, 512, 64, 64), 'float32'))
+                gv = R.call_tir(cls.relu, (gv0,), out_ty=R.Tensor((1, 512, 64, 64), dtype="float32"))
                 R.output(gv)
             return gv
 
@@ -981,7 +982,7 @@ def test_layer_norm_silu():
 
 def test_multiple_paths():
     # fmt: off
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
         @R.function
         def main(
@@ -1006,9 +1007,9 @@ def test_multiple_paths():
                 R.output(gv)
             return gv
 
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Expected:
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def add(rxplaceholder: T.Buffer((T.int64(2), T.int64(320), T.int64(64), T.int64(64)), "float32"), rxplaceholder_1: T.Buffer((T.int64(1), T.int64(320), T.int64(1), T.int64(1)), "float32"), T_add: T.Buffer((T.int64(2), T.int64(320), T.int64(64), T.int64(64)), "float32")):
             T.func_attr({"op_pattern": 0, "tirx.noalias": True})
             for ax0, ax1, ax2, ax3 in T.grid(T.int64(2), T.int64(320), T.int64(64), T.int64(64)):
@@ -1018,7 +1019,7 @@ def test_multiple_paths():
                     T.writes(T_add[v_ax0, v_ax1, v_ax2, v_ax3])
                     T_add[v_ax0, v_ax1, v_ax2, v_ax3] = rxplaceholder[v_ax0, v_ax1, v_ax2, v_ax3] + rxplaceholder_1[T.int64(0), v_ax1, T.int64(0), T.int64(0)]
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def add1(rxplaceholder: T.Buffer((T.int64(2), T.int64(320)), "float32"), rxplaceholder_1: T.Buffer((T.int64(320),), "float32"), T_add: T.Buffer((T.int64(2), T.int64(320)), "float32")):
             T.func_attr({"op_pattern": 0, "tirx.noalias": True})
             for ax0, ax1 in T.grid(T.int64(2), T.int64(320)):
@@ -1028,7 +1029,7 @@ def test_multiple_paths():
                     T.writes(T_add[v_ax0, v_ax1])
                     T_add[v_ax0, v_ax1] = rxplaceholder[v_ax0, v_ax1] + rxplaceholder_1[v_ax1]
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def add2(rxplaceholder: T.Buffer((T.int64(2), T.int64(320), T.int64(64), T.int64(64)), "float32"), rxplaceholder_1: T.Buffer((T.int64(2), T.int64(320), T.int64(1), T.int64(1)), "float32"), T_add: T.Buffer((T.int64(2), T.int64(320), T.int64(64), T.int64(64)), "float32")):
             T.func_attr({"op_pattern": 0, "tirx.noalias": True})
             for ax0, ax1, ax2, ax3 in T.grid(T.int64(2), T.int64(320), T.int64(64), T.int64(64)):
@@ -1038,7 +1039,7 @@ def test_multiple_paths():
                     T.writes(T_add[v_ax0, v_ax1, v_ax2, v_ax3])
                     T_add[v_ax0, v_ax1, v_ax2, v_ax3] = rxplaceholder[v_ax0, v_ax1, v_ax2, v_ax3] + rxplaceholder_1[v_ax0, v_ax1, T.int64(0), T.int64(0)]
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def conv2d(rxplaceholder: T.Buffer((T.int64(2), T.int64(320), T.int64(64), T.int64(64)), "float32"), rxplaceholder_1: T.Buffer((T.int64(320), T.int64(320), T.int64(3), T.int64(3)), "float32"), conv2d_nchw: T.Buffer((T.int64(2), T.int64(320), T.int64(64), T.int64(64)), "float32")):
             T.func_attr({"op_pattern": 4, "tirx.noalias": True})
             pad_temp = T.sblock_alloc_buffer((T.int64(2), T.int64(320), T.int64(66), T.int64(66)))
@@ -1057,7 +1058,7 @@ def test_multiple_paths():
                         conv2d_nchw[v_nn, v_ff, v_yy, v_xx] = T.float32(0)
                     conv2d_nchw[v_nn, v_ff, v_yy, v_xx] = conv2d_nchw[v_nn, v_ff, v_yy, v_xx] + pad_temp[v_nn, v_rc, v_yy + v_ry, v_xx + v_rx] * rxplaceholder_1[v_ff, v_rc, v_ry, v_rx]
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def matmul(rxplaceholder: T.Buffer((T.int64(2), T.int64(1280)), "float32"), rxplaceholder_1: T.Buffer((T.int64(1280), T.int64(320)), "float32"), matmul: T.Buffer((T.int64(2), T.int64(320)), "float32")):
             T.func_attr({"op_pattern": 4, "tirx.noalias": True})
             for i0, i1, k in T.grid(T.int64(2), T.int64(320), T.int64(1280)):
@@ -1069,7 +1070,7 @@ def test_multiple_paths():
                         matmul[v_i0, v_i1] = T.float32(0)
                     matmul[v_i0, v_i1] = matmul[v_i0, v_i1] + rxplaceholder[v_i0, v_k] * rxplaceholder_1[v_k, v_i1]
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def reshape(rxplaceholder: T.Buffer((T.int64(320),), "float32"), T_reshape: T.Buffer((T.int64(1), T.int64(320), T.int64(1), T.int64(1)), "float32")):
             T.func_attr({"op_pattern": 2, "tirx.noalias": True})
             for ax0, ax1, ax2, ax3 in T.grid(T.int64(1), T.int64(320), T.int64(1), T.int64(1)):
@@ -1079,7 +1080,7 @@ def test_multiple_paths():
                     T.writes(T_reshape[v_ax0, v_ax1, v_ax2, v_ax3])
                     T_reshape[v_ax0, v_ax1, v_ax2, v_ax3] = rxplaceholder[(v_ax1 + v_ax2 + v_ax3) % T.int64(320)]
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def reshape1(rxplaceholder: T.Buffer((T.int64(2), T.int64(320)), "float32"), T_reshape: T.Buffer((T.int64(2), T.int64(320), T.int64(1), T.int64(1)), "float32")):
             T.func_attr({"op_pattern": 2, "tirx.noalias": True})
             for ax0, ax1, ax2, ax3 in T.grid(T.int64(2), T.int64(320), T.int64(1), T.int64(1)):
@@ -1089,7 +1090,7 @@ def test_multiple_paths():
                     T.writes(T_reshape[v_ax0, v_ax1, v_ax2, v_ax3])
                     T_reshape[v_ax0, v_ax1, v_ax2, v_ax3] = rxplaceholder[((v_ax1 + v_ax2 + v_ax3) // T.int64(320) + v_ax0) % T.int64(2), (v_ax1 + v_ax2 + v_ax3) % T.int64(320)]
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def transpose(rxplaceholder: T.Buffer((T.int64(320), T.int64(1280)), "float32"), T_transpose: T.Buffer((T.int64(1280), T.int64(320)), "float32")):
             T.func_attr({"op_pattern": 2, "tirx.noalias": True})
             for ax0, ax1 in T.grid(T.int64(1280), T.int64(320)):
@@ -1104,9 +1105,9 @@ def test_multiple_paths():
             R.func_attr({"Primitive": True})
             cls = Expected
             with R.dataflow():
-                lv27 = R.call_tir(cls.conv2d, (inp_0, w1), out_sinfo=R.Tensor((2, 320, 64, 64), dtype="float32"))
-                lv29 = R.call_tir(cls.add, (lv27, lv28), out_sinfo=R.Tensor((2, 320, 64, 64), dtype="float32"))
-                gv = R.call_tir(cls.add2, (lv29, lv35), out_sinfo=R.Tensor((2, 320, 64, 64), dtype="float32"))
+                lv27 = R.call_tir(cls.conv2d, (inp_0, w1), out_ty=R.Tensor((2, 320, 64, 64), dtype="float32"))
+                lv29 = R.call_tir(cls.add, (lv27, lv28), out_ty=R.Tensor((2, 320, 64, 64), dtype="float32"))
+                gv = R.call_tir(cls.add2, (lv29, lv35), out_ty=R.Tensor((2, 320, 64, 64), dtype="float32"))
                 R.output(gv)
             return gv
 
@@ -1115,8 +1116,8 @@ def test_multiple_paths():
             cls = Expected
             R.func_attr({"Primitive": True})
             with R.dataflow():
-                lv32 = R.call_tir(cls.matmul, (inp_1, lv31), out_sinfo=R.Tensor((2, 320), dtype="float32"))
-                gv = R.call_tir(cls.add1, (lv32, b2), out_sinfo=R.Tensor((2, 320), dtype="float32"))
+                lv32 = R.call_tir(cls.matmul, (inp_1, lv31), out_ty=R.Tensor((2, 320), dtype="float32"))
+                gv = R.call_tir(cls.add1, (lv32, b2), out_ty=R.Tensor((2, 320), dtype="float32"))
                 R.output(gv)
             return gv
 
@@ -1125,10 +1126,10 @@ def test_multiple_paths():
             R.func_attr({"num_input": 2})
             cls = Expected
             with R.dataflow():
-                lv28 = R.call_tir(cls.reshape, (b1,), out_sinfo=R.Tensor((1, 320, 1, 1), dtype="float32"))
-                lv31 = R.call_tir(cls.transpose, (w2,), out_sinfo=R.Tensor((1280, 320), dtype="float32"))
+                lv28 = R.call_tir(cls.reshape, (b1,), out_ty=R.Tensor((1, 320, 1, 1), dtype="float32"))
+                lv31 = R.call_tir(cls.transpose, (w2,), out_ty=R.Tensor((1280, 320), dtype="float32"))
                 lv: R.Tensor((2, 320), dtype="float32") = cls.fused_matmul_add1(inp_1, lv31, b2)
-                lv35 = R.call_tir(cls.reshape1, (lv,), out_sinfo=R.Tensor((2, 320, 1, 1), dtype="float32"))
+                lv35 = R.call_tir(cls.reshape1, (lv,), out_ty=R.Tensor((2, 320, 1, 1), dtype="float32"))
                 lv1: R.Tensor((2, 320, 64, 64), dtype="float32") = cls.fused_conv2d_add_add2(inp_0, w1, lv28, lv35)
                 gv: R.Tensor((2, 320, 64, 64), dtype="float32") = lv1
                 R.output(gv)
@@ -1144,7 +1145,7 @@ def test_multiple_paths():
 def test_dead_group():
     # fmt: off
 
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
         @R.function
         def main(inp_0: R.Tensor((1, 784), dtype="float32"), inp_1: R.Tensor((1, 128), dtype="float32"), linear1_bias: R.Tensor((128,), dtype="float32"), linear1_weight: R.Tensor((128, 784), dtype="float32"), linear2_bias: R.Tensor((10,), dtype="float32"), linear2_weight: R.Tensor((10, 128), dtype="float32")) -> R.Tensor((1, 10), dtype="float32"):
@@ -1161,9 +1162,9 @@ def test_dead_group():
                 R.output(gv)
             return gv
 
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Expected:
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def add(rxplaceholder: T.Buffer((T.int64(1), T.int64(128)), "float32"), rxplaceholder_1: T.Buffer((T.int64(128),), "float32"), T_add: T.Buffer((T.int64(1), T.int64(128)), "float32")):
             T.func_attr({"op_pattern": 0, "tirx.noalias": True})
             # with T.sblock("root"):
@@ -1174,7 +1175,7 @@ def test_dead_group():
                     T.writes(T_add[v_ax0, v_ax1])
                     T_add[v_ax0, v_ax1] = rxplaceholder[v_ax0, v_ax1] + rxplaceholder_1[v_ax1]
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def add1(rxplaceholder: T.Buffer((T.int64(1), T.int64(10)), "float32"), rxplaceholder_1: T.Buffer((T.int64(10),), "float32"), T_add: T.Buffer((T.int64(1), T.int64(10)), "float32")):
             T.func_attr({"op_pattern": 0, "tirx.noalias": True})
             # with T.sblock("root"):
@@ -1185,7 +1186,7 @@ def test_dead_group():
                     T.writes(T_add[v_ax0, v_ax1])
                     T_add[v_ax0, v_ax1] = rxplaceholder[v_ax0, v_ax1] + rxplaceholder_1[v_ax1]
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def matmul(rxplaceholder: T.Buffer((T.int64(1), T.int64(784)), "float32"), rxplaceholder_1: T.Buffer((T.int64(784), T.int64(128)), "float32"), matmul_1: T.Buffer((T.int64(1), T.int64(128)), "float32")):
             T.func_attr({"op_pattern": 4, "tirx.noalias": True})
             # with T.sblock("root"):
@@ -1198,7 +1199,7 @@ def test_dead_group():
                         matmul_1[v_i0, v_i1] = T.float32(0)
                     matmul_1[v_i0, v_i1] = matmul_1[v_i0, v_i1] + rxplaceholder[v_i0, v_k] * rxplaceholder_1[v_k, v_i1]
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def matmul1(rxplaceholder: T.Buffer((T.int64(1), T.int64(128)), "float32"), rxplaceholder_1: T.Buffer((T.int64(128), T.int64(10)), "float32"), matmul: T.Buffer((T.int64(1), T.int64(10)), "float32")):
             T.func_attr({"op_pattern": 4, "tirx.noalias": True})
             # with T.sblock("root"):
@@ -1211,7 +1212,7 @@ def test_dead_group():
                         matmul[v_i0, v_i1] = T.float32(0)
                     matmul[v_i0, v_i1] = matmul[v_i0, v_i1] + rxplaceholder[v_i0, v_k] * rxplaceholder_1[v_k, v_i1]
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def relu(rxplaceholder: T.Buffer((T.int64(1), T.int64(128)), "float32"), compute: T.Buffer((T.int64(1), T.int64(128)), "float32")):
             T.func_attr({"op_pattern": 0, "tirx.noalias": True})
             # with T.sblock("root"):
@@ -1222,7 +1223,7 @@ def test_dead_group():
                     T.writes(compute[v_i0, v_i1])
                     compute[v_i0, v_i1] = T.max(rxplaceholder[v_i0, v_i1], T.float32(0))
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def transpose(rxplaceholder: T.Buffer((T.int64(128), T.int64(784)), "float32"), T_transpose: T.Buffer((T.int64(784), T.int64(128)), "float32")):
             T.func_attr({"op_pattern": 2, "tirx.noalias": True})
             # with T.sblock("root"):
@@ -1233,7 +1234,7 @@ def test_dead_group():
                     T.writes(T_transpose[v_ax0, v_ax1])
                     T_transpose[v_ax0, v_ax1] = rxplaceholder[v_ax1, v_ax0]
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def transpose1(rxplaceholder: T.Buffer((T.int64(10), T.int64(128)), "float32"), T_transpose: T.Buffer((T.int64(128), T.int64(10)), "float32")):
             T.func_attr({"op_pattern": 2, "tirx.noalias": True})
             # with T.sblock("root"):
@@ -1249,8 +1250,8 @@ def test_dead_group():
             R.func_attr({"Primitive": True})
             cls = Expected
             with R.dataflow():
-                lv5 = R.call_tir(cls.matmul1, (inp_1, lv4), out_sinfo=R.Tensor((1, 10), dtype="float32"))
-                gv = R.call_tir(cls.add1, (lv5, linear2_bias), out_sinfo=R.Tensor((1, 10), dtype="float32"))
+                lv5 = R.call_tir(cls.matmul1, (inp_1, lv4), out_ty=R.Tensor((1, 10), dtype="float32"))
+                gv = R.call_tir(cls.add1, (lv5, linear2_bias), out_ty=R.Tensor((1, 10), dtype="float32"))
                 R.output(gv)
             return gv
 
@@ -1259,8 +1260,8 @@ def test_dead_group():
             R.func_attr({"num_input": 1})
             cls = Expected
             with R.dataflow():
-                lv = R.call_tir(cls.transpose, (linear1_weight,), out_sinfo=R.Tensor((784, 128), dtype="float32"))
-                lv4 = R.call_tir(cls.transpose1, (linear2_weight,), out_sinfo=R.Tensor((128, 10), dtype="float32"))
+                lv = R.call_tir(cls.transpose, (linear1_weight,), out_ty=R.Tensor((784, 128), dtype="float32"))
+                lv4 = R.call_tir(cls.transpose1, (linear2_weight,), out_ty=R.Tensor((128, 10), dtype="float32"))
                 lv_1: R.Tensor((1, 10), dtype="float32") = cls.fused_matmul1_add1(inp_1, lv4, linear2_bias)
                 gv: R.Tensor((1, 10), dtype="float32") = lv_1
                 R.output(gv)
@@ -1273,7 +1274,7 @@ def test_dead_group():
 
 
 def test_symbolic_shape_aware_fuse():
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Before:
         @R.function
         def main(x: R.Tensor(["n", "m"], "float32")):
@@ -1284,7 +1285,7 @@ def test_symbolic_shape_aware_fuse():
                 R.output(gv)
             return gv
 
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Expected:
         @R.function(private=True)
         def fused_add_exp_squeeze(
@@ -1310,7 +1311,7 @@ def test_symbolic_shape_aware_fuse():
 
 
 def test_symbolic_shape_aware_fuse_2():
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Before:
         @R.function
         def main(s: R.Shape(["n"])):
@@ -1322,7 +1323,7 @@ def test_symbolic_shape_aware_fuse_2():
                 R.output(gv)
             return gv
 
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Expected:
         @R.function(private=True)
         def fused_full_trilu_broadcast_to(
@@ -1351,11 +1352,483 @@ def test_symbolic_shape_aware_fuse_2():
     _check(Before, Expected)
 
 
+def test_symbolic_prim_arg_after_tensor_arg():
+    @I.ir_module(s_tir=True)
+    class Before:
+        @T.prim_func(private=True, s_tir=True)
+        def add_one(x_handle: T.handle, n: T.int64, out_handle: T.handle):
+            T.func_attr({"op_pattern": 0, "tirx.noalias": True})
+            x = T.match_buffer(x_handle, (T.int64(1), n), "float32")
+            out = T.match_buffer(out_handle, (T.int64(1), n), "float32")
+            for i in range(n):
+                with T.sblock("add_one"):
+                    vi = T.axis.spatial(n, i)
+                    out[0, vi] = x[0, vi] + T.float32(1)
+
+        @T.prim_func(private=True, s_tir=True)
+        def exp(x_handle: T.handle, n: T.int64, out_handle: T.handle):
+            T.func_attr({"op_pattern": 0, "tirx.noalias": True})
+            x = T.match_buffer(x_handle, (T.int64(1), n), "float32")
+            out = T.match_buffer(out_handle, (T.int64(1), n), "float32")
+            for i in range(n):
+                with T.sblock("exp"):
+                    vi = T.axis.spatial(n, i)
+                    out[0, vi] = T.exp(x[0, vi])
+
+        @R.function
+        def main(
+            x: R.Tensor((1, "n"), dtype="float32"),
+        ) -> R.Tensor((1, "n"), dtype="float32"):
+            n = T.int64()
+            cls = Before
+            with R.dataflow():
+                lv = R.call_tir(
+                    cls.add_one,
+                    (x, n),
+                    out_ty=R.Tensor((1, n), dtype="float32"),
+                )
+                gv = R.call_tir(
+                    cls.exp,
+                    (lv, n),
+                    out_ty=R.Tensor((1, n), dtype="float32"),
+                )
+                R.output(gv)
+            return gv
+
+    mod = relax.transform.AnnotateTIROpPattern()(Before)
+    mod = relax.transform.FuseOps()(mod)
+    assert relax.analysis.check_well_formed(mod)
+
+    fused = next(
+        mod[global_var]
+        for global_var in mod.get_global_vars()
+        if global_var.name_hint.startswith("fused_")
+    )
+    assert len(fused.params) == 1
+    assert not isinstance(fused.params[0].ty, tvm.ir.PrimType)
+    assert fused.ret_ty.shape is not None
+
+    mod = relax.transform.FuseTIR()(mod)
+    assert relax.analysis.check_well_formed(mod)
+    fused_tir = next(
+        mod[global_var]
+        for global_var in mod.get_global_vars()
+        if global_var.name_hint.startswith("fused_")
+    )
+    assert tvm.tirx.analysis.verify_well_formed(fused_tir)
+
+
+def test_symbolic_prim_arg_before_tensor_arg():
+    @I.ir_module(s_tir=True)
+    class Before:
+        @T.prim_func(private=True, s_tir=True)
+        def add_one(n: T.int64, x_handle: T.handle, out_handle: T.handle):
+            T.func_attr({"op_pattern": 0, "tirx.noalias": True})
+            x = T.match_buffer(x_handle, (T.int64(1), n), "float32")
+            out = T.match_buffer(out_handle, (T.int64(1), n), "float32")
+            for i in range(n):
+                with T.sblock("add_one"):
+                    vi = T.axis.spatial(n, i)
+                    out[0, vi] = x[0, vi] + T.float32(1)
+
+        @T.prim_func(private=True, s_tir=True)
+        def exp(n: T.int64, x_handle: T.handle, out_handle: T.handle):
+            T.func_attr({"op_pattern": 0, "tirx.noalias": True})
+            x = T.match_buffer(x_handle, (T.int64(1), n), "float32")
+            out = T.match_buffer(out_handle, (T.int64(1), n), "float32")
+            for i in range(n):
+                with T.sblock("exp"):
+                    vi = T.axis.spatial(n, i)
+                    out[0, vi] = T.exp(x[0, vi])
+
+        @R.function
+        def main(
+            x: R.Tensor((1, "n"), dtype="float32"),
+        ) -> R.Tensor((1, "n"), dtype="float32"):
+            n = T.int64()
+            cls = Before
+            with R.dataflow():
+                lv = R.call_tir(
+                    cls.add_one,
+                    (n, x),
+                    out_ty=R.Tensor((1, n), dtype="float32"),
+                )
+                gv = R.call_tir(
+                    cls.exp,
+                    (n, lv),
+                    out_ty=R.Tensor((1, n), dtype="float32"),
+                )
+                R.output(gv)
+            return gv
+
+    mod = relax.transform.AnnotateTIROpPattern()(Before)
+    mod = relax.transform.FuseOps()(mod)
+    assert relax.analysis.check_well_formed(mod)
+
+    fused = next(
+        mod[global_var]
+        for global_var in mod.get_global_vars()
+        if global_var.name_hint.startswith("fused_")
+    )
+    assert len(fused.params) == 1
+    assert not isinstance(fused.params[0].ty, tvm.ir.PrimType)
+    assert fused.ret_ty.shape is not None
+
+    mod = relax.transform.FuseTIR()(mod)
+    assert relax.analysis.check_well_formed(mod)
+    fused_tir = next(
+        mod[global_var]
+        for global_var in mod.get_global_vars()
+        if global_var.name_hint.startswith("fused_")
+    )
+    assert tvm.tirx.analysis.verify_well_formed(fused_tir)
+
+
+def test_symbolic_prim_arg_reused_from_derived_tensor_shape():
+    @I.ir_module(s_tir=True)
+    class Before:
+        @T.prim_func(private=True, s_tir=True)
+        def add_one(x_handle: T.handle, n: T.int64, out_handle: T.handle):
+            T.func_attr({"op_pattern": 0, "tirx.noalias": True})
+            x = T.match_buffer(
+                x_handle,
+                (T.int64(1), (n - T.int64(1)) // T.int64(4) + T.int64(1)),
+                "float32",
+            )
+            out = T.match_buffer(
+                out_handle,
+                (T.int64(1), (n - T.int64(1)) // T.int64(4) + T.int64(1)),
+                "float32",
+            )
+            for i in range((n - T.int64(1)) // T.int64(4) + T.int64(1)):
+                with T.sblock("add_one"):
+                    vi = T.axis.spatial((n - T.int64(1)) // T.int64(4) + T.int64(1), i)
+                    out[0, vi] = x[0, vi] + T.float32(1)
+
+        @T.prim_func(private=True, s_tir=True)
+        def exp(x_handle: T.handle, n: T.int64, out_handle: T.handle):
+            T.func_attr({"op_pattern": 0, "tirx.noalias": True})
+            x = T.match_buffer(
+                x_handle,
+                (T.int64(1), (n - T.int64(1)) // T.int64(4) + T.int64(1)),
+                "float32",
+            )
+            out = T.match_buffer(
+                out_handle,
+                (T.int64(1), (n - T.int64(1)) // T.int64(4) + T.int64(1)),
+                "float32",
+            )
+            for i in range((n - T.int64(1)) // T.int64(4) + T.int64(1)):
+                with T.sblock("exp"):
+                    vi = T.axis.spatial((n - T.int64(1)) // T.int64(4) + T.int64(1), i)
+                    out[0, vi] = T.exp(x[0, vi])
+
+        @R.function
+        def main(
+            source: R.Tensor(("n",), dtype="float32"),
+            x: R.Tensor((1, "(n - 1) // 4 + 1"), dtype="float32"),
+        ) -> R.Tensor((1, "(n - 1) // 4 + 1"), dtype="float32"):
+            n = T.int64()
+            cls = Before
+            with R.dataflow():
+                lv = R.call_tir(
+                    cls.add_one,
+                    (x, n),
+                    out_ty=R.Tensor((1, (n - 1) // 4 + 1), dtype="float32"),
+                )
+                gv = R.call_tir(
+                    cls.exp,
+                    (lv, n),
+                    out_ty=R.Tensor((1, (n - 1) // 4 + 1), dtype="float32"),
+                )
+                R.output(gv)
+            return gv
+
+    mod = relax.transform.AnnotateTIROpPattern()(Before)
+    mod = relax.transform.FuseOps()(mod)
+
+    fused = next(
+        mod[global_var]
+        for global_var in mod.get_global_vars()
+        if global_var.name_hint.startswith("fused_")
+    )
+    assert len(fused.params) == 2
+    assert isinstance(fused.params[1].ty, relax.ShapeType)
+    assert all(not isinstance(param.ty, tvm.ir.PrimType) for param in fused.params)
+
+    mod = relax.transform.FuseTIR()(mod)
+    fused_tir = next(
+        mod[global_var]
+        for global_var in mod.get_global_vars()
+        if global_var.name_hint.startswith("fused_")
+    )
+    assert tvm.tirx.analysis.verify_well_formed(fused_tir)
+
+
+def test_symbolic_prim_arg_not_bound_by_derived_tensor_shape():
+    @I.ir_module(s_tir=True)
+    class Before:
+        @T.prim_func(private=True, s_tir=True)
+        def add_one(x_handle: T.handle, n: T.int64, m: T.int64, out_handle: T.handle):
+            T.func_attr({"op_pattern": 0, "tirx.noalias": True})
+            x = T.match_buffer(x_handle, (T.int64(1), n + T.int64(1)), "float32")
+            out = T.match_buffer(out_handle, (T.int64(1), n + T.int64(1)), "float32")
+            for i in range(n + T.int64(1)):
+                with T.sblock("add_one"):
+                    vi = T.axis.spatial(n + T.int64(1), i)
+                    out[0, vi] = x[0, vi] + T.float32(1)
+
+        @T.prim_func(private=True, s_tir=True)
+        def exp(x_handle: T.handle, n: T.int64, m: T.int64, out_handle: T.handle):
+            T.func_attr({"op_pattern": 0, "tirx.noalias": True})
+            x = T.match_buffer(x_handle, (T.int64(1), n + T.int64(1)), "float32")
+            out = T.match_buffer(out_handle, (T.int64(1), n + T.int64(1)), "float32")
+            for i in range(n + T.int64(1)):
+                with T.sblock("exp"):
+                    vi = T.axis.spatial(n + T.int64(1), i)
+                    out[0, vi] = T.exp(x[0, vi])
+
+        @R.function
+        def main(
+            shape: R.Shape(["n", "m"]),
+            x: R.Tensor((1, "n + 1"), dtype="float32"),
+        ) -> R.Tensor((1, "n + 1"), dtype="float32"):
+            n = T.int64()
+            m = T.int64()
+            cls = Before
+            with R.dataflow():
+                lv = R.call_tir(
+                    cls.add_one,
+                    (x, n, m),
+                    out_ty=R.Tensor((1, n + 1), dtype="float32"),
+                )
+                gv = R.call_tir(
+                    cls.exp,
+                    (lv, n, m),
+                    out_ty=R.Tensor((1, n + 1), dtype="float32"),
+                )
+                R.output(gv)
+            return gv
+
+    mod = relax.transform.AnnotateTIROpPattern()(Before)
+    mod = relax.transform.FuseOps()(mod)
+
+    fused = next(
+        mod[global_var]
+        for global_var in mod.get_global_vars()
+        if global_var.name_hint.startswith("fused_")
+    )
+    assert len(fused.params) == 3
+    assert sum(isinstance(param.ty, relax.ShapeType) for param in fused.params) == 1
+    assert sum(isinstance(param.ty, tvm.ir.PrimType) for param in fused.params) == 1
+
+
+def test_primitive_call_arg_not_inlined():
+    @I.ir_module(s_tir=True)
+    class Before:
+        @T.prim_func(private=True, s_tir=True)
+        def add_scalar(x_handle: T.handle, value: T.int64, out_handle: T.handle):
+            T.func_attr({"op_pattern": 0, "tirx.noalias": True})
+            x = T.match_buffer(x_handle, (T.int64(4),), "int64")
+            out = T.match_buffer(out_handle, (T.int64(4),), "int64")
+            for i in range(4):
+                with T.sblock("add_scalar"):
+                    vi = T.axis.spatial(4, i)
+                    out[vi] = x[vi] + value
+
+        @T.prim_func(private=True, s_tir=True)
+        def double(x_handle: T.handle, out_handle: T.handle):
+            T.func_attr({"op_pattern": 0, "tirx.noalias": True})
+            x = T.match_buffer(x_handle, (T.int64(4),), "int64")
+            out = T.match_buffer(out_handle, (T.int64(4),), "int64")
+            for i in range(4):
+                with T.sblock("double"):
+                    vi = T.axis.spatial(4, i)
+                    out[vi] = x[vi] * T.int64(2)
+
+        @R.function
+        def main(x: R.Tensor((4,), dtype="int64")):
+            cls = Before
+            with R.dataflow():
+                value: R.Prim("int64") = R.call_pure_packed("get_scalar", ty_args=R.Prim("int64"))
+                lv = R.call_tir(
+                    cls.add_scalar,
+                    (x, value),
+                    out_ty=R.Tensor((4,), dtype="int64"),
+                )
+                gv = R.call_tir(
+                    cls.double,
+                    (lv,),
+                    out_ty=R.Tensor((4,), dtype="int64"),
+                )
+                R.output(gv, value)
+            return gv, value
+
+    mod = relax.transform.AnnotateTIROpPattern()(Before)
+    mod = relax.transform.FuseOps()(mod)
+    assert relax.analysis.check_well_formed(mod)
+
+    fused = next(
+        mod[global_var]
+        for global_var in mod.get_global_vars()
+        if global_var.name_hint.startswith("fused_")
+    )
+    assert len(fused.params) == 2
+    assert sum(isinstance(param.ty, tvm.ir.PrimType) for param in fused.params) == 1
+
+    mod = relax.transform.FuseTIR()(mod)
+    assert relax.analysis.check_well_formed(mod)
+    fused_tir = next(
+        mod[global_var]
+        for global_var in mod.get_global_vars()
+        if global_var.name_hint.startswith("fused_")
+    )
+    assert tvm.tirx.analysis.verify_well_formed(fused_tir)
+
+
+def test_primitive_call_arg_used_by_output_shape_not_inlined():
+    @I.ir_module(s_tir=True)
+    class Before:
+        @T.prim_func(private=True, s_tir=True)
+        def make(n: T.int64, out_handle: T.handle):
+            T.func_attr({"op_pattern": 0, "tirx.noalias": True})
+            out = T.match_buffer(out_handle, (n,), "float32")
+            for i in range(n):
+                with T.sblock("make"):
+                    vi = T.axis.spatial(n, i)
+                    out[vi] = T.float32(1)
+
+        @T.prim_func(private=True, s_tir=True)
+        def double(x_handle: T.handle, n: T.int64, out_handle: T.handle):
+            T.func_attr({"op_pattern": 0, "tirx.noalias": True})
+            x = T.match_buffer(x_handle, (n,), "float32")
+            out = T.match_buffer(out_handle, (n,), "float32")
+            for i in range(n):
+                with T.sblock("double"):
+                    vi = T.axis.spatial(n, i)
+                    out[vi] = x[vi] * T.float32(2)
+
+        @R.function(pure=False)
+        def main():
+            cls = Before
+            n: R.Prim("int64") = R.call_packed("get_extent", ty_args=R.Prim("int64"))
+            with R.dataflow():
+                lv = R.call_tir(
+                    cls.make,
+                    (n,),
+                    out_ty=R.Tensor((n,), dtype="float32"),
+                )
+                gv = R.call_tir(
+                    cls.double,
+                    (lv, n),
+                    out_ty=R.Tensor((n,), dtype="float32"),
+                )
+                R.output(gv)
+            return gv
+
+    mod = relax.transform.AnnotateTIROpPattern()(Before)
+    mod = relax.transform.FuseOps()(mod)
+    assert relax.analysis.check_well_formed(mod)
+
+    fused = next(
+        mod[global_var]
+        for global_var in mod.get_global_vars()
+        if global_var.name_hint.startswith("fused_")
+    )
+    assert len(fused.params) == 1
+    assert isinstance(fused.params[0].ty, tvm.ir.PrimType)
+
+    packed_calls = []
+
+    def collect_packed_calls(expr):
+        if (
+            isinstance(expr, relax.Call)
+            and isinstance(expr.op, relax.ExternFunc)
+            and expr.op.global_symbol == "get_extent"
+        ):
+            packed_calls.append(expr)
+
+    relax.analysis.post_order_visit(mod["main"], collect_packed_calls)
+    assert len(packed_calls) == 1
+
+    packed_calls.clear()
+    relax.analysis.post_order_visit(
+        fused,
+        collect_packed_calls,
+    )
+    assert not packed_calls
+
+
+def test_symbolic_prim_arg_used_only_by_output_shape():
+    @I.ir_module(s_tir=True)
+    class Before:
+        @T.prim_func(private=True, s_tir=True)
+        def make(n: T.int64, out_handle: T.handle):
+            T.func_attr({"op_pattern": 0, "tirx.noalias": True})
+            out = T.match_buffer(out_handle, (n,), "float32")
+            for i in range(n):
+                with T.sblock("make"):
+                    vi = T.axis.spatial(n, i)
+                    out[vi] = T.float32(1)
+
+        @T.prim_func(private=True, s_tir=True)
+        def double(x_handle: T.handle, n: T.int64, out_handle: T.handle):
+            T.func_attr({"op_pattern": 0, "tirx.noalias": True})
+            x = T.match_buffer(x_handle, (n,), "float32")
+            out = T.match_buffer(out_handle, (n,), "float32")
+            for i in range(n):
+                with T.sblock("double"):
+                    vi = T.axis.spatial(n, i)
+                    out[vi] = x[vi] * T.float32(2)
+
+        @R.function
+        def main(
+            source: R.Tensor(("n",), dtype="float32"),
+        ) -> R.Tensor(("n",), dtype="float32"):
+            n = T.int64()
+            cls = Before
+            with R.dataflow():
+                lv = R.call_tir(
+                    cls.make,
+                    (n,),
+                    out_ty=R.Tensor((n,), dtype="float32"),
+                )
+                gv = R.call_tir(
+                    cls.double,
+                    (lv, n),
+                    out_ty=R.Tensor((n,), dtype="float32"),
+                )
+                R.output(gv)
+            return gv
+
+    mod = relax.transform.AnnotateTIROpPattern()(Before)
+    mod = relax.transform.FuseOps()(mod)
+    assert relax.analysis.check_well_formed(mod)
+
+    fused = next(
+        mod[global_var]
+        for global_var in mod.get_global_vars()
+        if global_var.name_hint.startswith("fused_")
+    )
+    assert len(fused.params) == 1
+    assert isinstance(fused.params[0].ty, relax.ShapeType)
+    assert fused.ret_ty.shape is not None
+
+    mod = relax.transform.FuseTIR()(mod)
+    assert relax.analysis.check_well_formed(mod)
+    fused_tir = next(
+        mod[global_var]
+        for global_var in mod.get_global_vars()
+        if global_var.name_hint.startswith("fused_")
+    )
+    assert tvm.tirx.analysis.verify_well_formed(fused_tir)
+
+
 def test_shape_expr_arg():
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Before:
         @R.function
-        def main(s: R.Shape(["n"]), kv_cache: R.Object):
+        def main(s: R.Shape(["n"]), kv_cache: R.Any):
             n = T.int64()
             with R.dataflow():
                 lv0 = R.emit_te(topi.full, [n, n], "float32", 0)
@@ -1365,12 +1838,12 @@ def test_shape_expr_arg():
                     "vm.builtin.attention_kv_cache_view",
                     kv_cache,
                     R.shape([1 + n, 32, 128]),
-                    sinfo_args=(R.Tensor((1 + n, 32, 128), dtype="float32"),),
+                    ty_args=(R.Tensor((1 + n, 32, 128), dtype="float32"),),
                 )
                 R.output(gv, lv2)
             return gv, lv2
 
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Expected:
         @R.function(private=True)
         def fused_full_trilu_broadcast_to(
@@ -1386,7 +1859,7 @@ def test_shape_expr_arg():
             return gv
 
         @R.function
-        def main(s: R.Shape(["n"]), kv_cache: R.Object):
+        def main(s: R.Shape(["n"]), kv_cache: R.Any):
             cls = Expected
             n = T.int64()
             with R.dataflow():
@@ -1397,7 +1870,7 @@ def test_shape_expr_arg():
                     "vm.builtin.attention_kv_cache_view",
                     kv_cache,
                     R.shape([1 + n, 32, 128]),
-                    sinfo_args=(R.Tensor((1 + n, 32, 128), dtype="float32"),),
+                    ty_args=(R.Tensor((1 + n, 32, 128), dtype="float32"),),
                 )
                 R.output(gv, lv)
             return gv, lv
@@ -1406,7 +1879,7 @@ def test_shape_expr_arg():
 
 
 def test_skipping_match_cast():
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
         @R.function
         def main(A: R.Tensor((10, 20), dtype="float32")) -> R.Tensor(dtype="float32", ndim=2):
@@ -1424,22 +1897,22 @@ def test_skipping_match_cast():
 
 
 def test_skipping_primvalue():
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
         @R.function
         def main(inp: R.Tensor((2, 2), dtype="float32")) -> R.Tensor((2, 2), dtype="float32"):
             with R.dataflow():
                 lv = R.call_pure_packed(
-                    "my_func1", inp, R.prim_value(0), sinfo_args=[R.Tensor((2, 2), dtype="float32")]
+                    "my_func1", inp, R.prim_value(0), ty_args=[R.Tensor((2, 2), dtype="float32")]
                 )
                 lv1 = R.call_pure_packed(
-                    "my_func2", lv, R.str("str"), sinfo_args=[R.Tensor((2, 2), dtype="float32")]
+                    "my_func2", lv, R.str("str"), ty_args=[R.Tensor((2, 2), dtype="float32")]
                 )
                 gv = R.call_pure_packed(
                     "my_func3",
                     lv1,
                     R.dtype("float32"),
-                    sinfo_args=[R.Tensor((2, 2), dtype="float32")],
+                    ty_args=[R.Tensor((2, 2), dtype="float32")],
                 )
                 R.output(gv)
             return gv
@@ -1448,7 +1921,7 @@ def test_skipping_primvalue():
 
 
 def test_partially_used_tuple_param():
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
         @R.function
         def main(
@@ -1469,7 +1942,7 @@ def test_partially_used_tuple_param():
                 R.output(gv)
             return gv
 
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Expected:
         @R.function(private=True)
         def fused_add_divide(
@@ -1509,9 +1982,9 @@ def test_partially_used_tuple_param():
 
 
 def test_call_tir_inplace():
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Module:
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def add(
             A: T.Buffer((T.int64(10), T.int64(20)), "float32"),
             B: T.Buffer((), "float32"),
@@ -1525,7 +1998,7 @@ def test_call_tir_inplace():
                     T.writes(Out[v_ax0, v_ax1])
                     Out[v_ax0, v_ax1] = A[v_ax0, v_ax1] + B[()]
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def exp_inplace(A: T.Buffer((T.int64(10), T.int64(20)), "float32")):
             T.func_attr({"tirx.noalias": True})
             for i0, i1 in T.grid(T.int64(10), T.int64(20)):
@@ -1535,7 +2008,7 @@ def test_call_tir_inplace():
                     T.writes(A[v_i0, v_i1])
                     A[v_i0, v_i1] = T.exp(A[v_i0, v_i1])
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def squeeze_inplace(A: T.Buffer((T.int64(10), T.int64(20)), "float32")):
             T.func_attr({"tirx.noalias": True})
             for ax0, ax1 in T.grid(T.int64(10), T.int64(20)):
@@ -1554,26 +2027,26 @@ def test_call_tir_inplace():
                 lv = R.call_tir(
                     cls.add,
                     (x, p0),
-                    out_sinfo=R.Tensor((10, 20), dtype="float32"),
+                    out_ty=R.Tensor((10, 20), dtype="float32"),
                 )
                 lv1 = R.call_tir_inplace(
                     cls.exp_inplace,
                     (lv,),
                     inplace_indices=[0],
-                    out_sinfo=R.Tensor((10, 20), dtype="float32"),
+                    out_ty=R.Tensor((10, 20), dtype="float32"),
                 )
                 gv = R.call_tir_inplace(
                     cls.squeeze_inplace,
                     (lv1,),
                     inplace_indices=[0],
-                    out_sinfo=R.Tensor((10, 20), dtype="float32"),
+                    out_ty=R.Tensor((10, 20), dtype="float32"),
                 )
                 R.output(gv)
             return gv
 
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Expected:
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def add(
             A: T.Buffer((T.int64(10), T.int64(20)), "float32"),
             B: T.Buffer((), "float32"),
@@ -1587,7 +2060,7 @@ def test_call_tir_inplace():
                     T.writes(Out[v_ax0, v_ax1])
                     Out[v_ax0, v_ax1] = A[v_ax0, v_ax1] + B[()]
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def exp_inplace(A: T.Buffer((T.int64(10), T.int64(20)), "float32")):
             T.func_attr({"tirx.noalias": True, "op_pattern": 0})
             for i0, i1 in T.grid(T.int64(10), T.int64(20)):
@@ -1597,7 +2070,7 @@ def test_call_tir_inplace():
                     T.writes(A[v_i0, v_i1])
                     A[v_i0, v_i1] = T.exp(A[v_i0, v_i1])
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def squeeze_inplace(A: T.Buffer((T.int64(10), T.int64(20)), "float32")):
             T.func_attr({"tirx.noalias": True, "op_pattern": 0})
             for ax0, ax1 in T.grid(T.int64(10), T.int64(20)):
@@ -1617,19 +2090,19 @@ def test_call_tir_inplace():
                 lv = R.call_tir(
                     cls.add,
                     (x, p0),
-                    out_sinfo=R.Tensor((10, 20), dtype="float32"),
+                    out_ty=R.Tensor((10, 20), dtype="float32"),
                 )
                 lv1 = R.call_tir_inplace(
                     cls.exp_inplace,
                     (lv,),
                     inplace_indices=[0],
-                    out_sinfo=R.Tensor((10, 20), dtype="float32"),
+                    out_ty=R.Tensor((10, 20), dtype="float32"),
                 )
                 gv = R.call_tir_inplace(
                     cls.squeeze_inplace,
                     (lv1,),
                     inplace_indices=[0],
-                    out_sinfo=R.Tensor((10, 20), dtype="float32"),
+                    out_ty=R.Tensor((10, 20), dtype="float32"),
                 )
                 R.output(gv)
             return gv
@@ -1651,9 +2124,9 @@ def test_call_tir_inplace():
 
 def test_packed_params():
     # fmt: off
-    @I.ir_module
+    @I.ir_module(s_tir=True)
     class Before:
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def cast(lv: T.Buffer((T.int64(16), T.int64(16)), "float16"), compute: T.Buffer((T.int64(16), T.int64(16)), "float32")):
             T.func_attr({"tirx.noalias": True})
             # with T.sblock("root"):
@@ -1664,7 +2137,7 @@ def test_packed_params():
                     T.writes(compute[v_i0, v_i1])
                     compute[v_i0, v_i1] = T.Cast("float32", lv[v_i0, v_i1])
 
-        @T.prim_func(private=True)
+        @T.prim_func(private=True, s_tir=True)
         def matmul(x: T.Buffer((T.int64(16), T.int64(16)), "float32"), lv2: T.Buffer((T.int64(16), T.int64(16)), "float32"), T_matmul: T.Buffer((T.int64(16), T.int64(16)), "float32")):
             T.func_attr({"tirx.noalias": True})
             # with T.sblock("root"):
@@ -1684,10 +2157,10 @@ def test_packed_params():
             with R.dataflow():
                 lv: R.Tensor((16, 16), dtype="float16") = packed_params[0]
                 lv1: R.Tensor((16, 16), dtype="float16") = packed_params[1]
-                lv2 = R.call_tir(cls.cast, (lv,), out_sinfo=R.Tensor((16, 16), dtype="float32"))
-                lv3 = R.call_tir(cls.matmul, (x, lv2), out_sinfo=R.Tensor((16, 16), dtype="float32"))
-                lv4 = R.call_tir(cls.cast, (lv1,), out_sinfo=R.Tensor((16, 16), dtype="float32"))
-                lv5 = R.call_tir(cls.matmul, (lv3, lv4), out_sinfo=R.Tensor((16, 16), dtype="float32"))
+                lv2 = R.call_tir(cls.cast, (lv,), out_ty=R.Tensor((16, 16), dtype="float32"))
+                lv3 = R.call_tir(cls.matmul, (x, lv2), out_ty=R.Tensor((16, 16), dtype="float32"))
+                lv4 = R.call_tir(cls.cast, (lv1,), out_ty=R.Tensor((16, 16), dtype="float32"))
+                lv5 = R.call_tir(cls.matmul, (lv3, lv4), out_ty=R.Tensor((16, 16), dtype="float32"))
                 gv: R.Tensor((16, 16), dtype="float32") = lv5
                 R.output(gv)
             return gv

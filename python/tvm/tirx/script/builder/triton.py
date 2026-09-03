@@ -24,10 +24,16 @@ from packaging import version
 from triton.runtime.jit import type_canonicalisation_dict
 
 from tvm import tirx
+from tvm.ir import PointerType, PrimType, is_prim_expr
 from tvm.runtime import Module
 from tvm.topi.utils import get_const_int
 
 from .external_kernel import BaseKernel
+
+if version.parse(triton.__version__) < version.parse("3.3.0"):
+    raise ImportError(
+        f"TIR Triton integration requires Triton >= 3.3.0, but found Triton {triton.__version__}"
+    )
 
 
 class TritonKernel(BaseKernel):
@@ -45,7 +51,7 @@ class TritonKernel(BaseKernel):
 
     def compile_to_device_module(
         self,
-        launch_args: list[int | tirx.PrimExpr],
+        launch_args: list[int | tirx.Expr],
         *args: list[Any],
         **kwargs: dict[str, Any],
     ) -> tuple[str, Module, list[Any]]:
@@ -74,12 +80,15 @@ class TritonKernel(BaseKernel):
             : len(grid)
         ]
         launch_args = [num_warps * 32] + list(grid)
-        if version.parse(triton.__version__) >= version.parse("3.3.0"):
-            kernel_arg_types = [
-                arg.dtype if not isinstance(arg, int) else "int64" for arg in kernel_args
-            ]
-        else:
-            kernel_arg_types = [arg.dtype for arg in kernel_args]
+        kernel_arg_types = []
+        for arg in kernel_args:
+            if isinstance(arg, int):
+                kernel_arg_types.append("int64")
+            elif isinstance(arg.ty, PointerType):
+                kernel_arg_types.append("handle")
+            else:
+                assert is_prim_expr(arg)
+                kernel_arg_types.append(str(arg.ty.dtype))
         if triton_kernel.metadata.shared > 0:
             # Add shared memory size to the launch arguments
             launch_param_tags.append("tirx.use_dyn_shared_memory")
@@ -93,7 +102,7 @@ class TritonKernel(BaseKernel):
 
     def _generate_triton_kernel(
         self, func, *args, **kwargs
-    ) -> tuple["triton.compiler.CompiledKernel", list[tirx.PrimExpr]]:
+    ) -> tuple["triton.compiler.CompiledKernel", list[tirx.Expr]]:
         """Deduce the kernel signature and generate the Triton kernel"""
 
         kernel_params = func.params
@@ -107,25 +116,21 @@ class TritonKernel(BaseKernel):
         for i, arg in enumerate(args):
             if kernel_params[i].is_constexpr:
                 constants[kernel_params[i].name] = get_const_int(arg)
-                if version.parse(triton.__version__) >= version.parse("3.3.0"):
-                    signature[kernel_params[i].name] = "constexpr"
-                    kernel_args.append(arg)
+                signature[kernel_params[i].name] = "constexpr"
+                kernel_args.append(arg)
                 continue
-            if arg.dtype == "handle":
-                assert isinstance(arg, tirx.Var)
-                elem_type = arg.type_annotation.element_type.dtype
+            if isinstance(arg.ty, PointerType):
+                assert isinstance(arg.ty.element_type, PrimType)
+                elem_type = arg.ty.element_type.dtype
                 pointer_type = "*" + type_canonicalisation_dict[elem_type]
                 signature[kernel_params[i].name] = pointer_type
             else:
-                signature[kernel_params[i].name] = type_canonicalisation_dict[arg.dtype]
+                assert is_prim_expr(arg)
+                signature[kernel_params[i].name] = type_canonicalisation_dict[arg.ty.dtype]
             kernel_args.append(arg)
 
         # TODO: Support default argument in the kernel
         # TODO: Add specialization for aligned buffer pointers
-        if version.parse(triton.__version__) >= version.parse("3.3.0"):
-            kwargs = {"constexprs": constants}
-        else:
-            kwargs = {"constants": constants}
-        source = triton.compiler.ASTSource(fn=func, signature=signature, **kwargs)
+        source = triton.compiler.ASTSource(fn=func, signature=signature, constexprs=constants)
         compiled = triton.compiler.compile(source, options=kwargs)
         return compiled, kernel_args

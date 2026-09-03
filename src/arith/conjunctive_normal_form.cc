@@ -24,7 +24,8 @@
 #include "conjunctive_normal_form.h"
 
 #include <tvm/arith/analyzer.h>
-#include <tvm/tirx/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/tirx/op.h>
 
 #include <optional>
 #include <unordered_map>
@@ -51,10 +52,10 @@ class AndOfOrs {
   explicit AndOfOrs(const PrimExpr& expr);
 
   /*! \brief Convert internal representation to PrimExpr */
-  PrimExpr AsPrimExpr() const;
+  PrimExpr ToPrimExpr() const;
 
   /*! \brief Simplify the internal representation */
-  void Simplify(Analyzer* analyzer);
+  void Simplify(AnalyzerObj* analyzer);
 
  private:
   /*! \brief Internal utility, simplify within each group of expressions
@@ -66,7 +67,7 @@ class AndOfOrs {
    *    before = (a == 5) && ((b < 10) || (b > 10))
    *    after  = (a == 5) && ((b != 10) || false)
    */
-  void SimplifyWithinChunks(Analyzer* analyzer);
+  void SimplifyWithinChunks(AnalyzerObj* analyzer);
 
   /*! \brief Internal utility, simplify across groups of expressions
    *
@@ -77,7 +78,7 @@ class AndOfOrs {
    *    before = ((a == 5) || (b <= 10)) && ((a == 5) || (b >= 10))
    *    after  = ((a == 5) || (b == 10)) && ((a == 5) || true)
    */
-  void SimplifyAcrossChunks(Analyzer* analyzer);
+  void SimplifyAcrossChunks(AnalyzerObj* analyzer);
 
   /*! \brief Remove instances of true/false from internal representation
    *
@@ -117,14 +118,14 @@ class AndOfOrs {
    * If successful, will overwrite the parameters `a` and `b` with the
    * simplified form.
    */
-  void TrySimplifyOr(Key* a, Key* b, Analyzer* analyzer);
+  void TrySimplifyOr(Key* a, Key* b, AnalyzerObj* analyzer);
 
   /*! \brief Attempt to simplify (a || b)
    *
    * If successful, will overwrite the parameters `a` and `b` with the
    * simplified form.
    */
-  void TrySimplifyAnd(Key* a, Key* b, Analyzer* analyzer);
+  void TrySimplifyAnd(Key* a, Key* b, AnalyzerObj* analyzer);
 
   /*! \brief The internal representation
    *
@@ -138,15 +139,15 @@ class AndOfOrs {
   /*! \brief Mapping from PrimExpr to internal Key */
   std::unordered_map<PrimExpr, Key, ffi::StructuralHash, ffi::StructuralEqual> expr_to_key_;
 
-  /*! \brief Cached key representing tirx::Bool(true) */
+  /*! \brief Cached key representing IntImm::Bool(true) */
   Key key_true_;
 
-  /*! \brief Cached key representing tirx::Bool(false) */
+  /*! \brief Cached key representing IntImm::Bool(false) */
   Key key_false_;
 };
 
 AndOfOrs::AndOfOrs(const PrimExpr& expr)
-    : key_true_(GetKey(Bool(true))), key_false_(GetKey(Bool(false))) {
+    : key_true_(GetKey(IntImm::Bool(true))), key_false_(GetKey(IntImm::Bool(false))) {
   VisitAndExpressions(expr, [&](const PrimExpr& outer_expr) {
     std::vector<Key> or_components;
     VisitOrExpressions(outer_expr, [&](const PrimExpr& inner_expr) {
@@ -232,10 +233,10 @@ PrimExpr AndOfOrs::GetExpr(AndOfOrs::Key key) const {
   return it->second;
 }
 
-PrimExpr AndOfOrs::AsPrimExpr() const {
-  PrimExpr expr = Bool(true);
+PrimExpr AndOfOrs::ToPrimExpr() const {
+  PrimExpr expr = IntImm::Bool(true);
   for (const auto& chunk : chunks_) {
-    PrimExpr chunk_expr = Bool(false);
+    PrimExpr chunk_expr = IntImm::Bool(false);
     for (Key j : chunk) {
       chunk_expr = chunk_expr || GetExpr(j);
     }
@@ -244,13 +245,13 @@ PrimExpr AndOfOrs::AsPrimExpr() const {
   return expr;
 }
 
-void AndOfOrs::TrySimplifyOr(Key* a_ptr, Key* b_ptr, Analyzer* analyzer) {
+void AndOfOrs::TrySimplifyOr(Key* a_ptr, Key* b_ptr, AnalyzerObj* analyzer) {
   Key& a = *a_ptr;
   Key& b = *b_ptr;
   PrimExpr joint = GetExpr(a) || GetExpr(b);
   PrimExpr simplified = analyzer->rewrite_simplify(joint);
   if (!ExprDeepEqual()(simplified, joint)) {
-    if (auto* simplified_or = simplified.as<OrNode>()) {
+    if (auto* simplified_or = simplified.as<prim::OrNode>()) {
       a = GetKey(simplified_or->a);
       b = GetKey(simplified_or->b);
     } else {
@@ -260,13 +261,13 @@ void AndOfOrs::TrySimplifyOr(Key* a_ptr, Key* b_ptr, Analyzer* analyzer) {
   }
 }
 
-void AndOfOrs::TrySimplifyAnd(Key* a_ptr, Key* b_ptr, Analyzer* analyzer) {
+void AndOfOrs::TrySimplifyAnd(Key* a_ptr, Key* b_ptr, AnalyzerObj* analyzer) {
   Key& a = *a_ptr;
   Key& b = *b_ptr;
   PrimExpr joint = GetExpr(a) && GetExpr(b);
   PrimExpr simplified = analyzer->rewrite_simplify(joint);
   if (!ExprDeepEqual()(simplified, joint)) {
-    if (auto* simplified_and = simplified.as<AndNode>()) {
+    if (auto* simplified_and = simplified.as<prim::AndNode>()) {
       a = GetKey(simplified_and->a);
       b = GetKey(simplified_and->b);
     } else {
@@ -276,14 +277,14 @@ void AndOfOrs::TrySimplifyAnd(Key* a_ptr, Key* b_ptr, Analyzer* analyzer) {
   }
 }
 
-void AndOfOrs::Simplify(Analyzer* analyzer) {
+void AndOfOrs::Simplify(AnalyzerObj* analyzer) {
   SimplifyWithinChunks(analyzer);
   RemoveTrueFalse();
   SimplifyAcrossChunks(analyzer);
   RemoveTrueFalse();
 }
 
-void AndOfOrs::SimplifyWithinChunks(Analyzer* analyzer) {
+void AndOfOrs::SimplifyWithinChunks(AnalyzerObj* analyzer) {
   for (auto& chunk : chunks_) {
     for (size_t expr_i = 0; expr_i < chunk.size(); expr_i++) {
       for (size_t expr_j = expr_i + 1; expr_j < chunk.size(); expr_j++) {
@@ -296,7 +297,7 @@ void AndOfOrs::SimplifyWithinChunks(Analyzer* analyzer) {
   }
 }
 
-void AndOfOrs::SimplifyAcrossChunks(Analyzer* analyzer) {
+void AndOfOrs::SimplifyAcrossChunks(AnalyzerObj* analyzer) {
   for (size_t i_and = 0; i_and < chunks_.size(); i_and++) {
     for (size_t j_and = i_and + 1; j_and < chunks_.size(); j_and++) {
       auto& i_chunk = chunks_[i_and];
@@ -366,7 +367,7 @@ void AndOfOrs::SimplifyAcrossChunks(Analyzer* analyzer) {
           // When attempting to simplify (B and C), the analyzer may
           // assume that A is false.
           PrimExpr known = [&]() {
-            PrimExpr known = Bool(true);
+            PrimExpr known = IntImm::Bool(true);
             for (const auto& key : i_chunk) {
               if (&key != &key_i) {
                 known = known && analyzer->Simplify(!GetExpr(key));
@@ -415,7 +416,7 @@ void AndOfOrs::RemoveTrueFalse() {
 // recursion.
 class DisableAndOfOrRecursion {
  public:
-  explicit DisableAndOfOrRecursion(Analyzer* analyzer)
+  explicit DisableAndOfOrRecursion(AnalyzerObj* analyzer)
       : analyzer_(analyzer), cached_flags_(analyzer->rewrite_simplify.GetEnabledExtensions()) {
     auto new_flags = static_cast<RewriteSimplifier::Extension>(
         cached_flags_ & (~RewriteSimplifier::kConvertBooleanToAndOfOrs));
@@ -427,17 +428,17 @@ class DisableAndOfOrRecursion {
   DisableAndOfOrRecursion& operator=(const DisableAndOfOrRecursion&) = delete;
 
  private:
-  Analyzer* analyzer_;
+  AnalyzerObj* analyzer_;
   RewriteSimplifier::Extension cached_flags_;
 };
 
 }  // namespace
 
-PrimExpr SimplifyAsAndOfOrs(const PrimExpr& expr, Analyzer* analyzer) {
+PrimExpr SimplifyAsAndOfOrs(const PrimExpr& expr, AnalyzerObj* analyzer) {
   DisableAndOfOrRecursion context(analyzer);
   AndOfOrs repr(analyzer->Simplify(expr));
   repr.Simplify(analyzer);
-  return repr.AsPrimExpr();
+  return repr.ToPrimExpr();
 }
 
 }  // namespace arith

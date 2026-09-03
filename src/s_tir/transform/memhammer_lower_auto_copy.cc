@@ -21,10 +21,11 @@
 #include <tvm/ffi/cast.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/op.h>
+#include <tvm/ir/prim/expr.h>
 #include <tvm/s_tir/stmt.h>
 #include <tvm/s_tir/transform.h>
 #include <tvm/target/target.h>
-#include <tvm/tirx/expr.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 
@@ -39,6 +40,7 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 
 using support::NDIntSet;
@@ -93,10 +95,10 @@ class AutoPadder {
    * \param buffers the given buffers
    * \return the list of new padded buffers
    */
-  ffi::Array<Buffer> PadSharedMemory(const ffi::Array<Buffer>& buffers) {
-    ffi::Array<Buffer> result;
+  ffi::Array<BufferVar> PadSharedMemory(const ffi::Array<BufferVar>& buffers) {
+    ffi::Array<BufferVar> result;
 
-    for (const Buffer& buffer : buffers) {
+    for (const BufferVar& buffer : buffers) {
       runtime::StorageScope scope = runtime::StorageScope::Create(buffer.scope());
       if (scope.rank == runtime::StorageRank::kShared) {
         auto iter_spaces = iter_spaces_[buffer.get()];
@@ -117,7 +119,7 @@ class AutoPadder {
         }
         PrimExpr stride = 1;
         ffi::Array<PrimExpr> reverse_strides;
-        int pad_min = padding_min_.Get(buffer).value_or(Integer(1)).IntValue();
+        int pad_min = static_cast<int>(padding_min_.Get(buffer).value_or(1));
         // Step 2. For each dimension, select a padding that has minimal bank conflict
         for (int k = n - 2; k >= 0; k--) {  // dims
           int max_pad_size =
@@ -168,14 +170,14 @@ class AutoPadder {
           reverse_strides.push_back(stride);
         }
         // Step 3. create the new padded buffer
-        ffi::ObjectPtr<BufferNode> b = ffi::make_object<BufferNode>(*buffer.get());
+        ffi::ObjectPtr<BufferTypeNode> b = CopyBufferType(buffer);
         ffi::Array<PrimExpr> strides;
         for (int i = static_cast<int>(reverse_strides.size()) - 1; i >= 0; i--) {
           strides.push_back(reverse_strides[i]);
         }
         strides.push_back(1);
         b->strides = strides;
-        Buffer new_buffer(b);
+        BufferVar new_buffer = RebuildBufferVar(buffer, std::move(b));
         result.push_back(new_buffer);
         padded_buffer_map_.Set(buffer, new_buffer);
       } else {
@@ -193,20 +195,21 @@ class AutoPadder {
   Stmt RewriteBufferAccess(const Stmt& stmt) {
     class Rewriter : public StmtExprMutator {
      public:
-      explicit Rewriter(const ffi::Map<Buffer, Buffer>& buffer_map) : buffer_map_(buffer_map) {}
+      explicit Rewriter(const ffi::Map<BufferVar, BufferVar>& buffer_map)
+          : buffer_map_(buffer_map) {}
 
      private:
-      PrimExpr VisitExpr_(const BufferLoadNode* _op) final {
-        BufferLoad load = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(_op));
-        BufferLoadNode* op = load.CopyOnWrite();
-        if (buffer_map_.count(op->buffer)) {
-          op->buffer = buffer_map_[op->buffer];
+      Expr VisitExpr_(const TensorLoadNode* _op) final {
+        TensorLoad load = StmtExprMutator::VisitExpr_(_op).as_or_throw<TensorLoad>();
+        BufferVar buffer = load->source.as_or_throw<tvm::tirx::BufferVar>();
+        if (buffer_map_.count(buffer)) {
+          return BufferLoad(buffer_map_[buffer], load->indices, load->span);
         }
         return load;
       }
 
       Stmt VisitStmt_(const BufferStoreNode* _op) final {
-        BufferStore store = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(_op));
+        BufferStore store = StmtExprMutator::VisitStmt_(_op).as_or_throw<BufferStore>();
         BufferStoreNode* op = store.CopyOnWrite();
         if (buffer_map_.count(op->buffer)) {
           op->buffer = buffer_map_[op->buffer];
@@ -245,7 +248,7 @@ class AutoPadder {
         for (const MatchBufferRegion& match_buffer : op->match_buffers) {
           if (buffer_map_.count(match_buffer->source->buffer)) {
             changed = true;
-            Buffer new_buffer = buffer_map_[match_buffer->source->buffer];
+            BufferVar new_buffer = buffer_map_[match_buffer->source->buffer];
             match_buffers.push_back(MatchBufferRegion(
                 match_buffer->buffer, BufferRegion(new_buffer, match_buffer->source->region)));
           } else {
@@ -268,7 +271,7 @@ class AutoPadder {
           return ffi::GetRef<SBlock>(op);
         }
       }
-      const ffi::Map<Buffer, Buffer>& buffer_map_;
+      const ffi::Map<BufferVar, BufferVar>& buffer_map_;
     };
     Rewriter rewriter(padded_buffer_map_);
     return rewriter(stmt);
@@ -454,7 +457,7 @@ class AutoPadder {
   class IterSpaceAnalyzer : public StmtExprVisitor {
    public:
     IterSpaceAnalyzer(const ffi::Map<Var, PrimExpr>& substitute_map, AutoPadder* self,
-                      int data_bits, const ffi::Map<ffi::String, Integer> warp_thread_extent)
+                      int data_bits, const ffi::Map<ffi::String, int64_t> warp_thread_extent)
         : substitute_map_(substitute_map),
           self(self),
           data_bits_(data_bits),
@@ -462,31 +465,31 @@ class AutoPadder {
 
    private:
     bool CheckVarContiguous(PrimExpr e, Var var, const ffi::Map<Var, PrimExpr>& subst_map) {
-      PrimExpr e1 = Substitute(e, [var](const Var& v) -> ffi::Optional<PrimExpr> {
+      PrimExpr e1 = Substitute(e, [var](const Var& v) -> ffi::Optional<Expr> {
         if (v.same_as(var)) {
-          return Integer(0);
+          return IntImm::Int32(0);
         } else {
-          return v;
+          return std::nullopt;
         }
       });
-      PrimExpr e2 = Substitute(e, [var](const Var& v) -> ffi::Optional<PrimExpr> {
+      PrimExpr e2 = Substitute(e, [var](const Var& v) -> ffi::Optional<Expr> {
         if (v.same_as(var)) {
-          return Integer(1);
+          return IntImm::Int32(1);
         } else {
-          return v;
+          return std::nullopt;
         }
       });
       arith::Analyzer analyzer;
-      return !analyzer.CanProve(Substitute(e2 - e1, subst_map) != 1);
+      return !analyzer->CanProve(Substitute(e2 - e1, subst_map) != 1);
     }
 
     void VisitStmt_(const ForNode* op) final {
       if (op->kind != ForKind::kThreadBinding) {
         substitute_map_.Set(op->loop_var, op->min);
       } else {
-        Integer extent =
+        int64_t extent =
             warp_thread_extent_.Get(op->thread_binding.value()->thread_tag).value_or(1);
-        var_range_.Set(op->loop_var, Range::FromMinExtent(op->min, extent));
+        var_range_.Set(op->loop_var, Range::FromMinExtent(op->min, IntImm::Int64(extent)));
       }
       if (op->kind == ForKind::kVectorized) {
         vector_var = op->loop_var;
@@ -513,7 +516,7 @@ class AutoPadder {
         ffi::Array<PrimExpr> substitued_indices;
         arith::Analyzer analyzer;
         for (const PrimExpr& e : op->indices) {
-          substitued_indices.push_back(analyzer.Simplify(Substitute(e, substitute_map_)));
+          substitued_indices.push_back(analyzer->Simplify(Substitute(e, substitute_map_)));
         }
         std::vector<std::vector<int>> iter_space =
             PatternCollector::CollectIterationSpace(substitued_indices, var_range_, data_bits_);
@@ -522,8 +525,8 @@ class AutoPadder {
         }
         if (vector_length_ != -1 &&
             CheckVarContiguous(op->indices.back(), vector_var, substitute_map_)) {
-          Integer m = self->padding_min_.Get(op->buffer).value_or(1);
-          self->padding_min_.Set(op->buffer, Downcast<Integer>(max(vector_length_, m)));
+          int64_t m = self->padding_min_.Get(op->buffer).value_or(1);
+          self->padding_min_.Set(op->buffer, std::max(static_cast<int64_t>(vector_length_), m));
         }
       }
       StmtExprVisitor::VisitStmt_(op);
@@ -535,23 +538,24 @@ class AutoPadder {
      * The iteration space would be {{0, 1}, {0, 4, ..., 60}}.
      * \param op the buffer load
      */
-    void VisitExpr_(const BufferLoadNode* op) final {
-      runtime::StorageScope scope = runtime::StorageScope::Create(op->buffer.scope());
+    void VisitExpr_(const TensorLoadNode* op) final {
+      BufferVar buffer = op->source.as_or_throw<tvm::tirx::BufferVar>();
+      runtime::StorageScope scope = runtime::StorageScope::Create(buffer.scope());
       if (scope.rank == runtime::StorageRank::kShared) {
         ffi::Array<PrimExpr> substitued_indices;
         arith::Analyzer analyzer;
         for (const PrimExpr& e : op->indices) {
-          substitued_indices.push_back(analyzer.Simplify(Substitute(e, substitute_map_)));
+          substitued_indices.push_back(analyzer->Simplify(Substitute(e, substitute_map_)));
         }
         std::vector<std::vector<int>> iter_space =
             PatternCollector::CollectIterationSpace(substitued_indices, var_range_, data_bits_);
         if (!iter_space.empty()) {
-          self->iter_spaces_[op->buffer.get()].push_back(iter_space);
+          self->iter_spaces_[buffer.get()].push_back(iter_space);
         }
         if (vector_length_ != -1 &&
             CheckVarContiguous(substitued_indices.back(), vector_var, substitute_map_)) {
-          Integer m = self->padding_min_.Get(op->buffer).value_or(1);
-          self->padding_min_.Set(op->buffer, Downcast<Integer>(max(vector_length_, m)));
+          int64_t m = self->padding_min_.Get(buffer).value_or(1);
+          self->padding_min_.Set(buffer, std::max(static_cast<int64_t>(vector_length_), m));
         }
       }
       StmtExprVisitor::VisitExpr_(op);
@@ -567,23 +571,25 @@ class AutoPadder {
     void VisitStmt_(const SBlockNode* op) final {
       if (const auto* eval = op->body.as<EvaluateNode>()) {
         if (const auto* call = eval->value.as<CallNode>()) {
-          if (call->op == builtin::tvm_load_matrix_sync() ||
-              call->op == builtin::tvm_store_matrix_sync()) {
+          static const Op& tvm_load_matrix_sync_op = Op::Get("tirx.tvm_load_matrix_sync");
+          static const Op& tvm_store_matrix_sync_op = Op::Get("tirx.tvm_store_matrix_sync");
+          if (call->op.same_as(tvm_load_matrix_sync_op) ||
+              call->op.same_as(tvm_store_matrix_sync_op)) {
             for (const MatchBufferRegion& r : op->match_buffers) {
-              Buffer src_buffer = r->source->buffer;
+              BufferVar src_buffer = r->source->buffer;
               runtime::StorageScope scope = runtime::StorageScope::Create(src_buffer.scope());
               if (scope.rank == runtime::StorageRank::kShared) {
                 Region region = r->source->region;
                 ffi::Array<PrimExpr> indices;
                 for (int i = 0; i < static_cast<int>(region.size()); i++) {
-                  Var var("region" + std::to_string(i));
-                  indices.push_back(region[i]->min + var);
+                  PrimVar var("region" + std::to_string(i));
+                  indices.push_back(region[i]->min + static_cast<PrimExpr>(var));
                   var_range_.Set(var, Range::FromMinExtent(0, region[i]->extent));
                 }
                 ffi::Array<PrimExpr> substitued_indices;
                 arith::Analyzer analyzer;
                 for (const PrimExpr& e : indices) {
-                  substitued_indices.push_back(analyzer.Simplify(Substitute(e, substitute_map_)));
+                  substitued_indices.push_back(analyzer->Simplify(Substitute(e, substitute_map_)));
                 }
                 std::vector<std::vector<int>> iter_space = PatternCollector::CollectIterationSpace(
                     substitued_indices, var_range_, data_bits_);
@@ -600,7 +606,7 @@ class AutoPadder {
     ffi::Map<Var, PrimExpr> substitute_map_;
     AutoPadder* self;
     int data_bits_;
-    ffi::Map<ffi::String, Integer> warp_thread_extent_;
+    ffi::Map<ffi::String, int64_t> warp_thread_extent_;
     ffi::Map<Var, Range> var_range_;
     int vector_length_ = -1;
     Var vector_var;
@@ -615,19 +621,19 @@ class AutoPadder {
    */
   void AnalyzeSharedMemoryAccess(const Stmt& stmt, const ffi::Array<For>& outer_loops,
                                  int data_bits,
-                                 const ffi::Map<ffi::String, Integer>& thread_extent) {
-    ffi::Map<ffi::String, Integer> warp_thread_extent;
-    Integer prod = 1;
+                                 const ffi::Map<ffi::String, int64_t>& thread_extent) {
+    ffi::Map<ffi::String, int64_t> warp_thread_extent;
+    int64_t prod = 1;
     ffi::Array<ffi::String> thread_tags{"threadIdx.x", "threadIdx.y", "threadIdx.z"};
-    arith::Analyzer analyzer;
     for (int i = 0; i < 3; i++) {
-      Integer extent = thread_extent.Get(thread_tags[i]).value_or(1);
-      if (analyzer.CanProve(prod * extent >= 32)) {
-        warp_thread_extent.Set(thread_tags[i], Downcast<Integer>(floordiv(32, prod)));
-        prod *= floordiv(32, prod);
+      int64_t extent = thread_extent.Get(thread_tags[i]).value_or(1);
+      if (prod * extent >= 32) {
+        int64_t warp_part = 32 / prod;
+        warp_thread_extent.Set(thread_tags[i], warp_part);
+        prod *= warp_part;
         break;
       } else {
-        warp_thread_extent.Set(thread_tags[i], Downcast<Integer>(extent));
+        warp_thread_extent.Set(thread_tags[i], extent);
         prod *= extent;
       }
     }
@@ -641,11 +647,11 @@ class AutoPadder {
 
  private:
   /*! \brief A map from the old buffers to the new padded buffers */
-  ffi::Map<Buffer, Buffer> padded_buffer_map_;
+  ffi::Map<BufferVar, BufferVar> padded_buffer_map_;
   /*! \brief A map from each buffer to the iteration spaces of the accesses*/
-  std::unordered_map<const BufferNode*, std::vector<std::vector<std::vector<int>>>> iter_spaces_;
+  std::unordered_map<const VarNode*, std::vector<std::vector<std::vector<int>>>> iter_spaces_;
   /*! \brief A map from each buffer to their minimal padding size */
-  ffi::Map<Buffer, Integer> padding_min_;
+  ffi::Map<BufferVar, int64_t> padding_min_;
   /*! \brief max padding size in relative to the original shape*/
   const double max_pad_factor_ = 0.25;
 
@@ -654,7 +660,7 @@ class AutoPadder {
 
 class AutoCopyMutator : public StmtExprMutator {
  public:
-  explicit AutoCopyMutator(ffi::Map<ffi::String, Integer> thread_extent)
+  explicit AutoCopyMutator(ffi::Map<ffi::String, int64_t> thread_extent)
       : thread_extent_(thread_extent) {}
   /**
    * \brief Replace old buffers with padded buffers in the stmt
@@ -665,7 +671,7 @@ class AutoCopyMutator : public StmtExprMutator {
 
  private:
   Stmt VisitStmt_(const SBlockNode* op) final {
-    SBlock block = Downcast<SBlock>(StmtMutator::VisitStmt_(op));
+    SBlock block = StmtMutator::VisitStmt_(op).as_or_throw<SBlock>();
     // only rewrite the block annotated with "auto_copy"
     if (!GetAnn<bool>(op, s_tir::attr::auto_copy).value_or(false)) {
       SBlockNode* n = block.CopyOnWrite();
@@ -699,12 +705,12 @@ class AutoCopyMutator : public StmtExprMutator {
     for (RewriteRule* rule : rules) {
       n->body = rule->Apply(std::move(n->body), constraints, &outputs);
     }
-    for (const Buffer& buffer : outputs.alloc_buffer) {
+    for (const BufferVar& buffer : outputs.alloc_buffer) {
       n->alloc_buffers.push_back(buffer);
     }
     for (const auto& p : outputs.padding_min) {
-      Integer m = padder.padding_min_.Get(p.first).value_or(1);
-      padder.padding_min_.Set(p.first, Downcast<Integer>(max(p.second, m)));
+      int64_t m = padder.padding_min_.Get(p.first).value_or(1);
+      padder.padding_min_.Set(p.first, std::max(p.second, m));
     }
     padder.AnalyzeSharedMemoryAccess(block->body, outer_loops_, data_bits, thread_extent_);
     n->alloc_buffers = padder.PadSharedMemory(std::move(n->alloc_buffers));
@@ -719,7 +725,7 @@ class AutoCopyMutator : public StmtExprMutator {
   }
 
   /*! \brief Thread extents collected. */
-  ffi::Map<ffi::String, Integer> thread_extent_;
+  ffi::Map<ffi::String, int64_t> thread_extent_;
   /*! \brief The outer loops during recursive visit */
   ffi::Array<For> outer_loops_;
   /*! \brief Calculating optimal padding size */
@@ -740,7 +746,7 @@ class AutoCopyMutator : public StmtExprMutator {
  */
 class ThreadExtentCollector : public StmtVisitor {
  public:
-  static ffi::Map<ffi::String, Integer> CollectThreadExtent(const Stmt& stmt) {
+  static ffi::Map<ffi::String, int64_t> CollectThreadExtent(const Stmt& stmt) {
     ThreadExtentCollector collector;
     collector(stmt);
     return collector.thread_extent_;
@@ -748,24 +754,24 @@ class ThreadExtentCollector : public StmtVisitor {
 
  private:
   void VisitStmt_(const SBlockNode* op) final {
-    if (ffi::Optional<Integer> warp_execution = GetAnn<Integer>(op, "warp_execution")) {
-      if (warp_execution.value()->value != 0) {
-        thread_extent_.Set("threadIdx.x", Integer(32));
+    if (ffi::Optional<int64_t> warp_execution = GetAnn<int64_t>(op, "warp_execution")) {
+      if (warp_execution.value() != 0) {
+        thread_extent_.Set("threadIdx.x", 32);
       }
     }
     StmtVisitor::VisitStmt_(op);
   }
   void VisitStmt_(const ForNode* op) final {
-    if (op->thread_binding.defined() && op->thread_binding.value()->iter_type == kThreadIndex) {
+    if (op->thread_binding.has_value() && op->thread_binding.value()->iter_type == kThreadIndex) {
       if (const auto* extent = op->extent.as<IntImmNode>()) {
-        thread_extent_.Set(op->thread_binding.value()->thread_tag, ffi::GetRef<Integer>(extent));
+        thread_extent_.Set(op->thread_binding.value()->thread_tag, extent->value);
       }
     }
     StmtVisitor::VisitStmt_(op);
   }
 
   /*! \brief the map from thread tag to its extent */
-  ffi::Map<ffi::String, Integer> thread_extent_;
+  ffi::Map<ffi::String, int64_t> thread_extent_;
 };
 
 namespace transform {

@@ -19,6 +19,7 @@
 #ifndef TVM_S_TIR_META_SCHEDULE_SCHEDULE_CUDA_THREAD_BIND_H_
 #define TVM_S_TIR_META_SCHEDULE_SCHEDULE_CUDA_THREAD_BIND_H_
 
+#include <tvm/ir/prim/expr.h>
 #include <tvm/s_tir/schedule/schedule.h>
 
 #include <algorithm>
@@ -27,6 +28,7 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 namespace meta_schedule {
 
 /*!
@@ -37,7 +39,7 @@ namespace meta_schedule {
  * \return A sampler that returns a random thread extent.
  */
 std::function<s_tir::ExprRV(int64_t)> MakeFactorSampler(s_tir::Schedule sch,
-                                                        ffi::Array<Integer> thread_extents);
+                                                        ffi::Array<int64_t> thread_extents);
 
 /*!
  * \brief Bind blockIdx.x and threadIdx.x to the given loop

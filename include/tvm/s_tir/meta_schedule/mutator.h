@@ -23,6 +23,7 @@
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/optional.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/prim/expr.h>
 #include <tvm/runtime/base.h>
 #include <tvm/s_tir/random_engine.h>
 #include <tvm/s_tir/schedule/schedule.h>
@@ -30,6 +31,7 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 namespace meta_schedule {
 
 class TuneContext;
@@ -95,11 +97,6 @@ class Mutator : public ffi::ObjectRef {
    * \return The cloned mutator.
    */
   using FClone = ffi::TypedFunction<Mutator()>;
-  /*!
-   * \brief Get the mutator as string with name.
-   * \return The string of the mutator.
-   */
-  using FAsString = ffi::TypedFunction<ffi::String()>;
   /*! \brief Create a Mutator that mutates the decision of instruction Sample-Perfect-Tile */
   TVM_DLL static Mutator MutateTileSize();
   /*!
@@ -128,11 +125,10 @@ class Mutator : public ffi::ObjectRef {
    * \param f_initialize_with_tune_context The packed function of `InitializeWithTuneContext`.
    * \param f_apply The packed function of `Apply`.
    * \param f_clone The packed function of `Clone`.
-   * \param f_as_string The packed function of `AsString`.
    * \return The mutator created.
    */
   TVM_DLL static Mutator PyMutator(FInitializeWithTuneContext f_initialize_with_tune_context,
-                                   FApply f_apply, FClone f_clone, FAsString f_as_string);
+                                   FApply f_apply, FClone f_clone);
   /*! \brief Create default mutators for LLVM */
   TVM_DLL static ffi::Map<Mutator, FloatImm, void> DefaultLLVM();
   /*! \brief Create default mutators for CUDA */
@@ -151,15 +147,12 @@ class PyMutatorNode : public MutatorNode {
   using FInitializeWithTuneContext = Mutator::FInitializeWithTuneContext;
   using FApply = Mutator::FApply;
   using FClone = Mutator::FClone;
-  using FAsString = Mutator::FAsString;
   /*! \brief The packed function to the `InitializeWithTuneContext` function. */
   FInitializeWithTuneContext f_initialize_with_tune_context;
   /*! \brief The packed function to the `Apply` function. */
   FApply f_apply;
   /*! \brief The packed function to the `Clone` function. */
   FClone f_clone;
-  /*! \brief The packed function to the `AsString` function. */
-  FAsString f_as_string;
 
   static void RegisterReflection() {
     namespace refl = tvm::ffi::reflection;
@@ -167,7 +160,6 @@ class PyMutatorNode : public MutatorNode {
     // `f_initialize_with_tune_context` is not registered
     // `f_apply` is not registered
     // `f_clone` is not registered
-    // `f_as_string` is not registered
   }
 
   void InitializeWithTuneContext(const TuneContext& context) final;

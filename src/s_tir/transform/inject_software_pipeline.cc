@@ -24,6 +24,8 @@
 #include <tvm/ffi/cast.h>
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/op.h>
+#include <tvm/ir/prim/builtin.h>
 #include <tvm/s_tir/stmt.h>
 #include <tvm/s_tir/transform.h>
 #include <tvm/target/target.h>
@@ -38,9 +40,25 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 
 namespace software_pipeline {
+
+namespace {
+
+ffi::Optional<Var> GetBufferDataVar(const ffi::Any& data) {
+  if (auto var = data.as<Var>()) {
+    return var;
+  }
+  if (const auto* call = data.as<CallNode>();
+      call && call->op.same_as(tirx::builtin::buffer_data()) && call->args.size() == 1) {
+    return call->args[0].as<Var>();
+  }
+  return std::nullopt;
+}
+
+}  // namespace
 
 /*!
  * \brief Create a block and infer the access region with the given body.
@@ -53,7 +71,7 @@ namespace software_pipeline {
  * \param buffer_data_to_buffer The map from buffer data to buffer.
  * \return The result block.
  */
-SBlock MakeSBlock(const Stmt& body, const ffi::Map<Var, Buffer>& buffer_data_to_buffer) {
+SBlock MakeSBlock(const Stmt& body, const ffi::Map<Var, BufferVar>& buffer_data_to_buffer) {
   if (const SBlockRealizeNode* block_realize = body.as<SBlockRealizeNode>()) {
     if (is_one(block_realize->predicate)) {
       // no need to create a new block
@@ -95,89 +113,94 @@ class PipelineOpaqueAccessRewriter {
    * \param fragment_info Information about tensor core fragment
    */
   PipelineOpaqueAccessRewriter(
-      const ffi::Map<Var, Buffer>& buffer_data_to_buffer,
-      const ffi::Map<Buffer, Buffer>& buffer_remap, const For& pipeline_loop,
+      const ffi::Map<Var, BufferVar>& buffer_data_to_buffer,
+      const ffi::Map<BufferVar, BufferVar>& buffer_remap, const For& pipeline_loop,
       const std::unordered_map<const VarNode*, FragmentInfo>& fragment_info)
       : buffer_data_to_buffer_(buffer_data_to_buffer),
         buffer_remap_(buffer_remap),
         pipeline_loop_(pipeline_loop),
         fragment_info_(fragment_info) {}
 
-  PrimExpr Rewrite(const Call& call) {
+  Expr Rewrite(const Call& call) {
     // Intrinsic calls should be handled explicitly here as they are opaque accesses to
     // buffer.
-    static const auto& load_matrix_sync = builtin::tvm_load_matrix_sync();
-    static const auto& store_matrix_sync = builtin::tvm_store_matrix_sync();
-    static const auto& mma_sync = builtin::tvm_mma_sync();
-    static const auto& access_ptr = builtin::tvm_access_ptr();
-    static const auto& ptx_ldmatrix = builtin::ptx_ldmatrix();
-    static const auto& ptx_mma = builtin::ptx_mma();
+    static const auto& access_ptr = tirx::builtin::tvm_access_ptr();
+    static const Op& load_matrix_sync = Op::Get("tirx.tvm_load_matrix_sync");
+    static const Op& store_matrix_sync = Op::Get("tirx.tvm_store_matrix_sync");
+    static const Op& mma_sync = Op::Get("tirx.tvm_mma_sync");
+    static const Op& ptx_ldmatrix_legacy = Op::Get("tirx.ptx_legacy.ldmatrix");
+    static const Op& ptx_mma_legacy = Op::Get("tirx.ptx_legacy.mma");
     if (call->op.same_as(load_matrix_sync) || call->op.same_as(store_matrix_sync)) {
-      const Buffer& buffer = buffer_data_to_buffer_.at(Downcast<Var>(call->args[0]));
+      const BufferVar& buffer = buffer_data_to_buffer_.at(GetBufferDataVar(call->args[0]).value());
       auto it = buffer_remap_.find(buffer);
       if (it != buffer_remap_.end()) {
-        ffi::Array<PrimExpr> new_args = call->args;
-        const Buffer& new_buffer = (*it).second;
-        new_args.Set(4, RewriteWmmaFragmentIndex(buffer, new_buffer, call->args[4]));
-        return Call(call->dtype, call->op, new_args, call->span);
+        ffi::Array<Expr> new_args = call->args;
+        const BufferVar& new_buffer = (*it).second;
+        new_args.Set(0, new_buffer.data());
+        new_args.Set(
+            4, RewriteWmmaFragmentIndex(buffer, new_buffer, call->args[4].as_or_throw<PrimExpr>()));
+        return Call(call->ty, call->op, new_args, call->attrs, {}, call->span);
       }
     } else if (call->op.same_as(mma_sync)) {
-      ffi::Array<PrimExpr> new_args = call->args;
+      ffi::Array<Expr> new_args = call->args;
       for (int i = 0; i < 4; i++) {
-        const Var& buffer_var = Downcast<Var>(call->args[i * 2]);
-        const PrimExpr& index = call->args[i * 2 + 1];
-        const Buffer& buffer = buffer_data_to_buffer_.at(buffer_var);
+        const Var& buffer_var = GetBufferDataVar(call->args[i * 2]).value();
+        PrimExpr index = call->args[i * 2 + 1].as_or_throw<PrimExpr>();
+        const BufferVar& buffer = buffer_data_to_buffer_.at(buffer_var);
         auto it = buffer_remap_.find(buffer);
         if (it != buffer_remap_.end()) {
+          const BufferVar& new_buffer = (*it).second;
           PrimExpr new_index = RewriteWmmaFragmentIndex(buffer, (*it).second, index);
+          new_args.Set(i * 2, new_buffer.data());
           new_args.Set(i * 2 + 1, new_index);
         }
       }
-      return Call(call->dtype, call->op, new_args, call->span);
+      return Call(call->ty, call->op, new_args, call->attrs, {}, call->span);
     } else if (call->op.same_as(access_ptr)) {
       return RewriteBufferAccess(call, {1});
-    } else if (call->op.same_as(ptx_mma)) {
+    } else if (call->op.same_as(ptx_mma_legacy)) {
       return RewriteBufferAccess(call, {6, 8, 10});
-    } else if (call->op.same_as(ptx_ldmatrix)) {
+    } else if (call->op.same_as(ptx_ldmatrix_legacy)) {
       return RewriteBufferAccess(call, {3});
     }
     return call;
   }
 
  private:
-  int GetWmmaFragmentSize(const Buffer& buffer) {
-    auto it = fragment_info_.find(buffer->data.get());
+  int GetWmmaFragmentSize(const BufferVar& buffer) {
+    auto it = fragment_info_.find(buffer.get());
     TVM_FFI_ICHECK(it != fragment_info_.end());
     const FragmentInfo& info = (*it).second;
     return info.GetSize();
   }
 
-  PrimExpr RewriteWmmaFragmentIndex(const Buffer& old_buffer, const Buffer& new_buffer,
+  PrimExpr RewriteWmmaFragmentIndex(const BufferVar& old_buffer, const BufferVar& new_buffer,
                                     const PrimExpr& old_index) {
     PrimExpr new_buffer_offset = old_index;
 
     int fragment_size = GetWmmaFragmentSize(old_buffer);
     PrimExpr offset =
         floordiv(foldl([](PrimExpr a, PrimExpr b, Span span) { return mul(a, b, span); },
-                       make_const(DataType::Int(32), 1), old_buffer->shape),
+                       IntImm::Int32(1), old_buffer->shape),
                  fragment_size);
     new_buffer_offset +=
         floormod(pipeline_loop_->loop_var - pipeline_loop_->min, new_buffer->shape[0]) * offset;
     return new_buffer_offset;
   }
 
-  PrimExpr RewriteBufferAccess(const Call& call, const std::vector<int> arg_indices) {
+  Expr RewriteBufferAccess(const Call& call, const std::vector<int> arg_indices) {
     auto product = [](const ffi::Array<PrimExpr>& input) {
       return foldl([](PrimExpr a, PrimExpr b, Span span) { return mul(a, b, span); },
-                   make_const(DataType::Int(32), 1), input);
+                   IntImm::Int32(1), input);
     };
-    ffi::Array<PrimExpr> new_args = call->args;
+    ffi::Array<Expr> new_args = call->args;
     for (int i : arg_indices) {
-      const Buffer& buffer = buffer_data_to_buffer_.at(Downcast<Var>(call->args[i]));
+      const BufferVar& buffer = buffer_data_to_buffer_.at(GetBufferDataVar(call->args[i]).value());
       auto it = buffer_remap_.find(buffer);
       if (it != buffer_remap_.end()) {
-        const Buffer& new_buffer = (*it).second;
-        const PrimExpr& old_index = call->args[i + 1];
+        const BufferVar& new_buffer = (*it).second;
+        new_args.Set(i, new_buffer.data());
+        PrimExpr old_index = call->args[i + 1].as_or_throw<PrimExpr>();
         PrimExpr offset;
         if (new_buffer->strides.empty()) {
           offset = product(buffer->shape);
@@ -187,7 +210,7 @@ class PipelineOpaqueAccessRewriter {
         if (buffer.scope() == "m16n8k8.matrixA" || buffer.scope() == "m16n8k8.matrixB") {
           // mma scope size will shrink by warp size
           // @see transform_mma_buffer_layout
-          TVM_FFI_ICHECK_EQ(Downcast<IntImm>(floormod(offset, 32))->value, 0)
+          TVM_FFI_ICHECK_EQ(floormod(offset, 32).as_or_throw<IntImm>()->value, 0)
               << "mma scope size should be multiple of warp size";
           offset = floordiv(offset, 32);
         }
@@ -196,11 +219,11 @@ class PipelineOpaqueAccessRewriter {
         new_args.Set(i + 1, new_index);
       }
     }
-    return Call(call->dtype, call->op, new_args, call->span);
+    return Call(call->ty, call->op, new_args, call->attrs, {}, call->span);
   }
 
-  const ffi::Map<Var, Buffer>& buffer_data_to_buffer_;
-  const ffi::Map<Buffer, Buffer>& buffer_remap_;
+  const ffi::Map<Var, BufferVar>& buffer_data_to_buffer_;
+  const ffi::Map<BufferVar, BufferVar>& buffer_remap_;
   const For& pipeline_loop_;
   const std::unordered_map<const VarNode*, FragmentInfo>& fragment_info_;
 };
@@ -222,8 +245,8 @@ class PipelineBodyRewriter : public StmtExprMutator {
    *        of a two-stage software pipeline, only one version of these buffers are accessed.
    * \param fragment_info Information about tensor core fragment
    */
-  PipelineBodyRewriter(const ffi::Map<Var, Buffer>& buffer_data_to_buffer,
-                       const ffi::Map<Buffer, Buffer>& buffer_remap, For pipeline_loop,
+  PipelineBodyRewriter(const ffi::Map<Var, BufferVar>& buffer_data_to_buffer,
+                       const ffi::Map<BufferVar, BufferVar>& buffer_remap, For pipeline_loop,
                        bool access_all_versions,
                        const std::unordered_map<const VarNode*, FragmentInfo>& fragment_info)
       : buffer_data_to_buffer_(buffer_data_to_buffer),
@@ -231,14 +254,18 @@ class PipelineBodyRewriter : public StmtExprMutator {
         pipeline_loop_(pipeline_loop),
         access_all_versions_(access_all_versions),
         opaque_access_rewriter_(buffer_data_to_buffer_, buffer_remap_, pipeline_loop_,
-                                fragment_info) {}
+                                fragment_info) {
+    for (const auto& [_, remapped] : buffer_remap_) {
+      buffer_data_to_buffer_.Set(remapped.var(), remapped);
+    }
+  }
 
  private:
   BufferRegion RewritePipelineBufferRegion(const BufferRegion& buffer_region) const {
     auto it = buffer_remap_.find(buffer_region->buffer);
     if (it != buffer_remap_.end()) {
       Region new_region = buffer_region->region;
-      const Buffer& new_buffer = (*it).second;
+      const BufferVar& new_buffer = (*it).second;
       // For pipeline buffers, relax the access region of the first dimension to full extent
       // if access_all_versions == true
       Range accessed_version =
@@ -246,7 +273,7 @@ class PipelineBodyRewriter : public StmtExprMutator {
               ? Range::FromMinExtent(0, new_buffer->shape[0])
               : Range::FromMinExtent(floormod((pipeline_loop_->loop_var - pipeline_loop_->min),
                                               new_buffer->shape[0]),
-                                     Integer(1));
+                                     IntImm::Int32(1));
       new_region.insert(new_region.begin(), accessed_version);
       return BufferRegion(new_buffer, new_region);
     }
@@ -254,10 +281,10 @@ class PipelineBodyRewriter : public StmtExprMutator {
   }
 
   Stmt VisitStmt_(const SBlockNode* op) final {
-    for (const Buffer& alloc_buffer : op->alloc_buffers) {
-      buffer_data_to_buffer_.Set(alloc_buffer->data, alloc_buffer);
+    for (const BufferVar& alloc_buffer : op->alloc_buffers) {
+      buffer_data_to_buffer_.Set(alloc_buffer.var(), alloc_buffer);
     }
-    SBlock block = Downcast<SBlock>(StmtExprMutator::VisitStmt_(op));
+    SBlock block = StmtExprMutator::VisitStmt_(op).as_or_throw<SBlock>();
     SBlockNode* n = block.CopyOnWrite();
     n->reads.MutateByApply([this](const BufferRegion& buffer_region) {
       return RewritePipelineBufferRegion(buffer_region);
@@ -265,19 +292,19 @@ class PipelineBodyRewriter : public StmtExprMutator {
     n->writes.MutateByApply([this](const BufferRegion& buffer_region) {
       return RewritePipelineBufferRegion(buffer_region);
     });
-    for (const Buffer& alloc_buffer : op->alloc_buffers) {
-      buffer_data_to_buffer_.erase(alloc_buffer->data);
+    for (const BufferVar& alloc_buffer : op->alloc_buffers) {
+      buffer_data_to_buffer_.erase(alloc_buffer.var());
     }
     return block;
   }
 
   Stmt VisitStmt_(const BufferStoreNode* op) final {
-    BufferStore store = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
+    BufferStore store = StmtExprMutator::VisitStmt_(op).as_or_throw<BufferStore>();
     auto it = buffer_remap_.find(store->buffer);
     if (it == buffer_remap_.end()) {
       return store;
     }
-    const Buffer& new_buffer = (*it).second;
+    const BufferVar& new_buffer = (*it).second;
     auto* n = store.CopyOnWrite();
     n->buffer = new_buffer;
     PrimExpr version =
@@ -286,28 +313,27 @@ class PipelineBodyRewriter : public StmtExprMutator {
     return store;
   }
 
-  PrimExpr VisitExpr_(const BufferLoadNode* op) final {
-    BufferLoad load = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
-    auto it = buffer_remap_.find(load->buffer);
+  Expr VisitExpr_(const TensorLoadNode* op) final {
+    TensorLoad load = StmtExprMutator::VisitExpr_(op).as_or_throw<TensorLoad>();
+    auto it = buffer_remap_.find(load->source.as_or_throw<tvm::tirx::BufferVar>());
     if (it == buffer_remap_.end()) {
       return load;
     }
-    const Buffer& new_buffer = (*it).second;
-    auto* n = load.CopyOnWrite();
-    n->buffer = new_buffer;
+    const BufferVar& new_buffer = (*it).second;
     PrimExpr version =
         floormod((pipeline_loop_->loop_var - pipeline_loop_->min), new_buffer->shape[0]);
-    n->indices.insert(n->indices.begin(), version);
-    return load;
+    ffi::Array<PrimExpr> indices = load->indices;
+    indices.insert(indices.begin(), version);
+    return BufferLoad(new_buffer, indices, load->span);
   }
 
-  PrimExpr VisitExpr_(const CallNode* op) final {
-    Call call = Downcast<Call>(StmtExprMutator::VisitExpr_(op));
+  Expr VisitExpr_(const CallNode* op) final {
+    Call call = StmtExprMutator::VisitExpr_(op).as_or_throw<Call>();
     return opaque_access_rewriter_.Rewrite(call);
   }
 
-  ffi::Map<Var, Buffer> buffer_data_to_buffer_;
-  ffi::Map<Buffer, Buffer> buffer_remap_;
+  ffi::Map<Var, BufferVar> buffer_data_to_buffer_;
+  ffi::Map<BufferVar, BufferVar> buffer_remap_;
   For pipeline_loop_;
   bool access_all_versions_;
   PipelineOpaqueAccessRewriter opaque_access_rewriter_;
@@ -319,9 +345,9 @@ class PipelineBodyRewriter : public StmtExprMutator {
 class PipelineRewriter : public StmtExprMutator {
  public:
   static Stmt Rewrite(
-      ffi::Map<Var, Buffer> buffer_data_to_buffer,
-      const std::unordered_set<Buffer, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>& double_buffers,
-      const ffi::Array<Buffer> pipeline_allocs, const For& pipeline_loop,
+      ffi::Map<Var, BufferVar> buffer_data_to_buffer,
+      const std::unordered_set<BufferVar, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>& double_buffers,
+      const ffi::Array<BufferVar> pipeline_allocs, const For& pipeline_loop,
       const PipelineInfo& pipeline_info,
       const std::unordered_map<const VarNode*, FragmentInfo>& fragment_info,
       const ffi::Map<ffi::String, ffi::Any> preserved_annotations) {
@@ -332,9 +358,9 @@ class PipelineRewriter : public StmtExprMutator {
 
  private:
   PipelineRewriter(
-      ffi::Map<Var, Buffer> buffer_data_to_buffer,
-      const std::unordered_set<Buffer, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>& double_buffers,
-      const ffi::Array<Buffer>& pipeline_allocs, const For& pipeline_loop,
+      ffi::Map<Var, BufferVar> buffer_data_to_buffer,
+      const std::unordered_set<BufferVar, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>& double_buffers,
+      const ffi::Array<BufferVar>& pipeline_allocs, const For& pipeline_loop,
       const PipelineInfo& pipeline_info,
       const std::unordered_map<const VarNode*, FragmentInfo>& fragment_info,
       const ffi::Map<ffi::String, ffi::Any> preserved_annotations)
@@ -350,13 +376,16 @@ class PipelineRewriter : public StmtExprMutator {
   Stmt BuildPipeline() {
     // Step 1: Analyze accesses to the buffers in the pipeline and compute the number of versions
     // need to maintain for each buffer.
-    std::unordered_map<Buffer, BufferAccessInfo, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> infos =
+    std::unordered_map<BufferVar, BufferAccessInfo, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> infos =
         GetBufferAccessInfo();
-    for (const Buffer& buffer : pipeline_allocs_) {
+    for (const BufferVar& buffer : pipeline_allocs_) {
       int num_versions = ComputeBufferVersions(buffer, infos.at(buffer));
       if (num_versions > 1) {
         buffer_remap_.Set(buffer, RewriteAllocBuffer(buffer, num_versions));
       }
+    }
+    for (const auto& [_, remapped] : buffer_remap_) {
+      buffer_data_to_buffer_.Set(remapped.var(), remapped);
     }
 
     ordered_stmts_.resize(pipeline_info_.size());
@@ -374,7 +403,7 @@ class PipelineRewriter : public StmtExprMutator {
     // to ensure the epilogue interval do not overlap the prologue interval.
     PrimExpr epigogue_start = pipeline_loop_->min + pipeline_loop_->extent;
     ffi::Optional<PrimExpr> extra_epilogue_lower_bound = std::nullopt;
-    if (max_stage_ > 1 && !analyzer_.CanProveGreaterEqual(pipeline_loop_->extent, max_stage_)) {
+    if (max_stage_ > 1 && !analyzer_->CanProveGreaterEqual(pipeline_loop_->extent, max_stage_)) {
       if (is_const_int(epigogue_start)) {
         epigogue_start = max(epigogue_start, pipeline_loop_->min + max_stage_);
       } else {
@@ -390,14 +419,16 @@ class PipelineRewriter : public StmtExprMutator {
     SeqStmt stmt = SeqStmt({prologue, body, epilogue});
 
     // Step 3: Make a new block that contains new buffer allocations after pipeline rewriting.
-    ffi::Array<Buffer> alloc_buffers;
+    ffi::Array<BufferVar> alloc_buffers;
     for (const auto& alloc : pipeline_allocs_) {
-      alloc_buffers.push_back(buffer_remap_.Get(alloc).value_or(alloc));
-      buffer_data_to_buffer_.erase(alloc->data);
+      BufferVar remapped = buffer_remap_.Get(alloc).value_or(alloc);
+      alloc_buffers.push_back(remapped);
+      buffer_data_to_buffer_.erase(alloc.var());
+      buffer_data_to_buffer_.erase(remapped.var());
     }
     SBlock block = MakeSBlock(stmt, buffer_data_to_buffer_);
     block.CopyOnWrite()->alloc_buffers = std::move(alloc_buffers);
-    return SBlockRealize({}, Bool(true), block);
+    return SBlockRealize({}, IntImm::Bool(true), block);
   }
 
  private:
@@ -407,9 +438,9 @@ class PipelineRewriter : public StmtExprMutator {
    * This method check the 'define' and 'use' stage of the buffers in the software pipeline, which
    * can be used to compute the number of versions needed to maintain after rewriting.
    */
-  std::unordered_map<Buffer, BufferAccessInfo, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+  std::unordered_map<BufferVar, BufferAccessInfo, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
   GetBufferAccessInfo() {
-    std::unordered_map<Buffer, BufferAccessInfo, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> infos;
+    std::unordered_map<BufferVar, BufferAccessInfo, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> infos;
     for (const auto& pair : pipeline_info_) {
       const SBlock& block = pair.first;
       int stage = pair.second.stage;
@@ -472,7 +503,7 @@ class PipelineRewriter : public StmtExprMutator {
    * \param buffer_info The access information of the target buffer.
    * \return The number of versions required for the target buffer.
    */
-  int ComputeBufferVersions(const Buffer& buffer, const BufferAccessInfo& buffer_info) {
+  int ComputeBufferVersions(const BufferVar& buffer, const BufferAccessInfo& buffer_info) {
     if (buffer_info.def == -1) {
       // Keep the original number of versions as buffers defined outside the software pipeline
       // should not be mutated.
@@ -534,21 +565,21 @@ class PipelineRewriter : public StmtExprMutator {
    * \param num_versions The number of versions to keep.
    * \return The resized buffer.
    */
-  Buffer RewriteAllocBuffer(const Buffer& buffer, int num_versions) {
-    ffi::ObjectPtr<BufferNode> new_buffer = ffi::make_object<BufferNode>(*(buffer.get()));
+  BufferVar RewriteAllocBuffer(const BufferVar& buffer, int num_versions) {
+    ffi::ObjectPtr<BufferTypeNode> new_buffer = CopyBufferType(buffer);
     new_buffer->shape.insert(new_buffer->shape.begin(), PrimExpr(num_versions));
     if (new_buffer->strides.size()) {
       TVM_FFI_ICHECK(new_buffer->strides.size() + 1 == new_buffer->shape.size());
       PrimExpr stride_0 = new_buffer->strides[0] * new_buffer->shape[1];
       new_buffer->strides.insert(new_buffer->strides.begin(), stride_0);
     }
-    return Buffer(new_buffer);
+    return RebuildBufferVar(buffer, std::move(new_buffer));
   }
 
   // Per-stage states that need to be tracked across pipeline prologue, body, and epilogue.
   struct AsyncStateGlobal {
     // Buffers that this stage asynchronously writes.
-    std::unordered_set<const BufferNode*> dst_buffers;
+    std::unordered_set<const VarNode*> dst_buffers;
     // An imaginary index that the latest async operation associated with this stage has written
     // into. Only valid if all associated predicates are true, so that we can count the number of
     // async invocations exactly. When it is valid, it is the "sum of extents of loops that have
@@ -556,7 +587,7 @@ class PipelineRewriter : public StmtExprMutator {
     // is only needed to compute wait count for epilogue without async producers.
     ffi::Optional<PrimExpr> producer_head{PrimExpr(-1)};
 
-    bool writes(Buffer buf) const { return dst_buffers.count(buf.get()) > 0; }
+    bool writes(BufferVar buf) const { return dst_buffers.count(buf.get()) > 0; }
   };
 
   // Per-stage states that are local to each of pipeline prologue, body, and epilogue.
@@ -582,7 +613,7 @@ class PipelineRewriter : public StmtExprMutator {
     // until a point where we encounter a consumer of async result buffers. This is used to decide
     // if the producer_head of each buffer points to a copy written in the current or previous
     // iteration.
-    std::unordered_set<const BufferNode*> seen;
+    std::unordered_set<const VarNode*> seen;
 
     // A symbolic expression representing the index the latest async operation associated with this
     // stage has written into, at the "current" iteration.
@@ -609,8 +640,8 @@ class PipelineRewriter : public StmtExprMutator {
 
   // Determine where to insert async_wait and the corresponding wait count.
   void PopulateWaitCounts(const std::vector<RewrittenSBlockInfo>& new_blocks,
-                          arith::Analyzer* ana_normalized,
-                          const std::unordered_map<const BufferNode*, int>& buffer_to_commit_group,
+                          arith::AnalyzerObj* ana_normalized,
+                          const std::unordered_map<const VarNode*, int>& buffer_to_commit_group,
                           std::map<int, AsyncStateLocal>* async_states_local) {
     for (size_t i = 0; i < new_blocks.size(); ++i) {
       if (new_blocks[i].is_async) {
@@ -707,14 +738,14 @@ class PipelineRewriter : public StmtExprMutator {
         }
       }
 
-      auto wait_count = [=, &ana_normalized]() {
+      auto wait_count = [=, this, &ana_normalized]() {
         auto sum = PrimExpr(0);
         for (auto producer_head : producer_head_per_commit) {
           if (producer_head && ana_normalized->CanProve(producer_head.value() >= 0)) {
             // Here, new_blocks[i].access_index corresponds to "consumer_head".
             // The difference of producer_head and consumer_head is precisely the number of
             // async commit groups that can still be in flight after this wait.
-            sum += analyzer_.Simplify(producer_head.value() - new_blocks[i].access_index);
+            sum += analyzer_->Simplify(producer_head.value() - new_blocks[i].access_index);
           } else {
             // The precise count cannot be determined, give up.
             return PrimExpr(0);
@@ -727,7 +758,7 @@ class PipelineRewriter : public StmtExprMutator {
 
       if (!pending_wait.valid()) {
         pending_wait = {static_cast<int>(i), wait_count};
-      } else if (analyzer_.CanProve(wait_count < pending_wait.wait_count)) {
+      } else if (analyzer_->CanProve(wait_count < pending_wait.wait_count)) {
         // Coalesce multiple wait_queue if the later one allows fewer in-flight ops.
         pending_wait = {pending_wait.insert_before, wait_count};
       }
@@ -739,7 +770,7 @@ class PipelineRewriter : public StmtExprMutator {
   ffi::Array<Stmt> CompletePipelineLoopStatements(
       const std::vector<RewrittenSBlockInfo>& blocks,
       const std::map<int, AsyncStateLocal>& async_states_local,
-      arith::Analyzer* ana_normalized) const {
+      arith::AnalyzerObj* ana_normalized) const {
     std::vector<RewrittenSBlockInfo> new_blocks = blocks;
     std::vector<int> commit_group_indices(new_blocks.size(), -1);
     for (const auto& [stage_id, state] : async_states_local) {
@@ -756,18 +787,19 @@ class PipelineRewriter : public StmtExprMutator {
         auto attach_wait_scope = [&new_blocks](int i, int stage_id, PrimExpr wait_count) {
           auto& block = new_blocks[i].block;
           SBlockNode* n = block.CopyOnWrite();
-          auto zero = make_zero(DataType::Int(32));
           n->body =
-              AttrStmt(zero, s_tir::attr::async_wait_queue_scope, stage_id,
-                       AttrStmt(zero, s_tir::attr::async_wait_inflight_count, wait_count, n->body));
+              AttrStmt(0, s_tir::attr::async_wait_queue_scope, stage_id,
+                       AttrStmt(0, s_tir::attr::async_wait_inflight_count, wait_count, n->body));
         };
 
         if (state.predicate && !ana_normalized->CanProve(state.predicate.value())) {
           // If the async operation that this wait_queue is waiting on is predicated, and we cannot
           // prove that the predicate is always true, the precise wait count is only valid
           // at iterations where the predicate is true;
-          auto wait_count = Call(DataType::Int(32), builtin::if_then_else(),
-                                 {state.predicate.value(), state.pending_wait.wait_count, 0});
+          auto wait_count =
+              Call(PrimType::Int(32), prim::builtin::if_then_else(),
+                   ffi::Array<PrimExpr>{state.predicate.value(), state.pending_wait.wait_count, 0})
+                  .as_or_throw<PrimExpr>();
           attach_wait_scope(state.pending_wait.insert_before, stage_id, wait_count);
         } else {
           attach_wait_scope(state.pending_wait.insert_before, stage_id,
@@ -800,8 +832,8 @@ class PipelineRewriter : public StmtExprMutator {
         }
 
         for (auto body : group_bodies) {
-          auto commit_queue_scope = AttrStmt(make_zero(DataType::Int(32)),
-                                             s_tir::attr::async_commit_queue_scope, stage_id, body);
+          auto commit_queue_scope =
+              AttrStmt(0, s_tir::attr::async_commit_queue_scope, stage_id, body);
           auto new_block = MakeSBlock(commit_queue_scope, buffer_data_to_buffer_);
           stmts.push_back(SBlockRealize({}, predicate, new_block));
         }
@@ -824,62 +856,66 @@ class PipelineRewriter : public StmtExprMutator {
     PrimExpr new_loop_var;
     PrimExpr extent = end - start;
 
-    auto make_nop = []() { return SBlockRealize({}, Bool(true), MakeSBlock(Evaluate(0), {})); };
+    auto make_nop = []() {
+      return SBlockRealize({}, IntImm::Bool(true), MakeSBlock(Evaluate(0), {}));
+    };
 
-    if (analyzer_.CanProve(extent <= 0)) {
+    if (analyzer_->CanProve(extent <= 0)) {
       return make_nop();
     }
-    bool is_unit_loop = analyzer_.CanProveEqual(extent, 1);
+    bool is_unit_loop = analyzer_->CanProveEqual(extent, 1);
     if (is_unit_loop) {
       new_loop_var = start;  // use constants as the loop var for unit loops
     } else {
-      new_loop_var = pipeline_loop_->loop_var.copy_with_suffix("");
-      analyzer_.Bind(Downcast<Var>(new_loop_var), Range(start, end));
+      new_loop_var = pipeline_loop_->loop_var.CopyWithSuffix("");
+      analyzer_->Bind(new_loop_var.as_or_throw<Var>(), Range(start, end));
     }
 
     // In contrast to analyzer_ which is bound to [start, end), this one is bound to
     // the "normalized" range, [pipeline_loop_->min, extent).
     arith::Analyzer ana_normalized;
     if (!is_unit_loop) {
-      ana_normalized.Bind(Downcast<Var>(new_loop_var), Range(pipeline_loop_->min, extent));
+      ana_normalized->Bind(new_loop_var.as_or_throw<Var>(), Range(pipeline_loop_->min, extent));
     }
 
     std::vector<RewrittenSBlockInfo> new_blocks;
 
     // Async related
     std::map<int, AsyncStateLocal> async_states_local;
-    std::unordered_map<const BufferNode*, int> buffer_to_commit_group;
+    std::unordered_map<const VarNode*, int> buffer_to_commit_group;
 
     for (const SBlock& block : ordered_stmts_) {
       int stage = pipeline_info_.at(block).stage;
       PrimExpr skewed_loop_var = new_loop_var - stage;
-      PrimExpr inbound = analyzer_.Simplify(pipeline_loop_->min <= skewed_loop_var) &&
+      PrimExpr inbound = analyzer_->Simplify(pipeline_loop_->min <= skewed_loop_var) &&
                          (skewed_loop_var < pipeline_loop_->min + pipeline_loop_->extent);
-      if (extra_loop_lower_bound.defined()) {
-        inbound = analyzer_.Simplify(inbound && new_loop_var >= extra_loop_lower_bound.value());
+      if (extra_loop_lower_bound.has_value()) {
+        inbound = analyzer_->Simplify(inbound && new_loop_var >= extra_loop_lower_bound.value());
       }
-      if (analyzer_.CanProve(!inbound)) {
+      if (analyzer_->CanProve(!inbound)) {
         continue;
       }
-      SBlock new_block = Downcast<SBlock>(
-          PipelineBodyRewriter(buffer_data_to_buffer_, buffer_remap_, pipeline_loop_,
-                               max_stage_ != 1, fragment_info_)(block));
+      SBlock new_block = PipelineBodyRewriter(buffer_data_to_buffer_, buffer_remap_, pipeline_loop_,
+                                              max_stage_ != 1, fragment_info_)(block)
+                             .as_or_throw<SBlock>();
 
       PrimExpr delta = start - pipeline_loop_->min;
       // This variable corresponds to
       // - "producer_head" if this stage is an async producer
       // - "consumer_head" if this stage reads from asynchronously written buffers.
-      PrimExpr normalized_access_index = is_unit_loop ? skewed_loop_var : skewed_loop_var + delta;
+      PrimExpr skewed_loop_prim = skewed_loop_var.as_or_throw<PrimExpr>();
+      PrimExpr normalized_access_index = is_unit_loop ? skewed_loop_prim : skewed_loop_prim + delta;
 
       // Adjust the block predicate and the body according to the final loop bound
       //  [pipeline_loop_->min, extent).
       if (!is_unit_loop) {
-        Var loop_iter = Downcast<Var>(new_loop_var);
-        inbound = Substitute(inbound, {{loop_iter, loop_iter + delta}});
+        Var loop_iter = new_loop_var.as_or_throw<Var>();
+        inbound = Substitute(
+            inbound, ffi::Map<Var, Expr>{{loop_iter, loop_iter.as_or_throw<PrimExpr>() + delta}});
       }
 
-      new_block = Downcast<SBlock>(
-          Substitute(new_block, {{pipeline_loop_->loop_var, normalized_access_index}}));
+      new_block = Substitute(new_block, {{pipeline_loop_->loop_var, normalized_access_index}})
+                      .as_or_throw<SBlock>();
 
       if (pipeline_info_[block].async) {
         auto& local_state = async_states_local[stage];
@@ -910,14 +946,14 @@ class PipelineRewriter : public StmtExprMutator {
 
         local_state.producer_head = normalized_access_index;
 
-        if (!local_state.predicate || ana_normalized.CanProve(local_state.predicate.value())) {
+        if (!local_state.predicate || ana_normalized->CanProve(local_state.predicate.value())) {
           local_state.predicate = inbound;
         } else if (local_state.predicate) {
-          local_state.predicate = ana_normalized.Simplify(local_state.predicate.value() & inbound);
+          local_state.predicate = ana_normalized->Simplify(local_state.predicate.value() & inbound);
         }
 
         SBlockNode* n = new_block.CopyOnWrite();
-        n->body = AttrStmt(make_zero(DataType::Int(32)), s_tir::attr::async_scope, 1, n->body);
+        n->body = AttrStmt(0, s_tir::attr::async_scope, 1, n->body);
       }
 
       new_blocks.push_back(
@@ -933,8 +969,10 @@ class PipelineRewriter : public StmtExprMutator {
       }
     }
 
-    PopulateWaitCounts(new_blocks, &ana_normalized, buffer_to_commit_group, &async_states_local);
-    auto stmts = CompletePipelineLoopStatements(new_blocks, async_states_local, &ana_normalized);
+    PopulateWaitCounts(new_blocks, ana_normalized.get(), buffer_to_commit_group,
+                       &async_states_local);
+    auto stmts =
+        CompletePipelineLoopStatements(new_blocks, async_states_local, ana_normalized.get());
 
     Stmt new_loop{nullptr};
 
@@ -948,7 +986,7 @@ class PipelineRewriter : public StmtExprMutator {
     }
 
     if (!is_unit_loop) {
-      new_loop = For(Downcast<Var>(new_loop_var), pipeline_loop_->min, extent,
+      new_loop = For(new_loop_var.as_or_throw<PrimVar>(), pipeline_loop_->min, extent,
                      unroll_loop ? ForKind::kUnrolled : pipeline_loop_->kind, std::move(new_loop),
                      std::nullopt, preserved_annotations_, std::nullopt);
     }
@@ -958,7 +996,7 @@ class PipelineRewriter : public StmtExprMutator {
       const int stage_id = kv.first;
       const AsyncStateLocal& state = kv.second;
 
-      if (state.predicate && ana_normalized.CanProve(state.predicate.value()) &&
+      if (state.predicate && ana_normalized->CanProve(state.predicate.value()) &&
           async_states[stage_id].producer_head) {
         // Advance the "global" producer head if it is still valid and we know exactly how much we
         // can increment
@@ -970,18 +1008,19 @@ class PipelineRewriter : public StmtExprMutator {
       }
     }
 
-    return SBlockRealize({}, Bool(true), MakeSBlock(std::move(new_loop), buffer_data_to_buffer_));
+    return SBlockRealize({}, IntImm::Bool(true),
+                         MakeSBlock(std::move(new_loop), buffer_data_to_buffer_));
   }
 
   arith::Analyzer analyzer_;
-  ffi::Map<Var, Buffer> buffer_data_to_buffer_;
-  const std::unordered_set<Buffer, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>& double_buffers_;
-  ffi::Array<Buffer> pipeline_allocs_;
+  ffi::Map<Var, BufferVar> buffer_data_to_buffer_;
+  const std::unordered_set<BufferVar, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>& double_buffers_;
+  ffi::Array<BufferVar> pipeline_allocs_;
   For pipeline_loop_;
   PipelineInfo pipeline_info_;
   const std::unordered_map<const VarNode*, FragmentInfo>& fragment_info_;
   int max_stage_ = -1;
-  ffi::Map<Buffer, Buffer> buffer_remap_;
+  ffi::Map<BufferVar, BufferVar> buffer_remap_;
   ffi::Array<SBlock> ordered_stmts_;
   std::map<int, AsyncStateGlobal> async_states;
   ffi::Map<ffi::String, ffi::Any> preserved_annotations_;
@@ -1004,7 +1043,7 @@ void BuildDependencyGraph(const ffi::Array<SBlock>& blocks,
 
   for (const SBlock& block : blocks) {
     for (const BufferRegion& read : block->reads) {
-      auto it = buffer_writers.find(read->buffer->data);
+      auto it = buffer_writers.find(read->buffer.var());
       if (it != buffer_writers.end()) {
         for (const SBlock& writer : it->second) {
           if (dep_src2dst != nullptr) {
@@ -1017,7 +1056,7 @@ void BuildDependencyGraph(const ffi::Array<SBlock>& blocks,
       }
     }
     for (const BufferRegion& write : block->writes) {
-      buffer_writers[write->buffer->data].push_back(block);
+      buffer_writers[write->buffer.var()].push_back(block);
     }
   }
 }
@@ -1027,9 +1066,10 @@ class PipelineInjector : private StmtExprMutator {
   static Stmt Inject(const PrimFunc& func) {
     auto global_symbol = func->GetAttr<ffi::String>(tvm::attr::kGlobalSymbol);
     PipelineInjector injector(global_symbol);
-    for (const auto& kv : func->buffer_map) {
-      const Buffer& buffer = kv.second;
-      injector.buffer_data_to_buffer_.Set(buffer->data, buffer);
+    for (const Var& param : func->params) {
+      if (auto buffer = param.as<BufferVar>()) {
+        injector.buffer_data_to_buffer_.Set(buffer.value().var(), buffer.value());
+      }
     }
     injector.fragment_info_ = GetTensorCoreFragmentInfo(func->body);
     return injector(func->body);
@@ -1086,7 +1126,7 @@ class PipelineInjector : private StmtExprMutator {
 
   Stmt VisitStmt_(const ForNode* op) final {
     // Step 1: Recursively rewrite the children first.
-    For for_node = Downcast<For>(StmtExprMutator::VisitStmt_(op));
+    For for_node = StmtExprMutator::VisitStmt_(op).as_or_throw<For>();
     if (!HasPipelineAnnotation(op)) {
       return for_node;
     }
@@ -1094,12 +1134,12 @@ class PipelineInjector : private StmtExprMutator {
     // the for-loop. If the for-loop has BlockRealize as its child, the pipeline body will be the
     // child of the block.
     Stmt pipeline_body{nullptr};
-    ffi::Array<Buffer> pipeline_allocs;
+    ffi::Array<BufferVar> pipeline_allocs;
     if (const auto* realize = for_node->body.as<SBlockRealizeNode>()) {
       const auto& block = realize->block;
       for (const auto& buffer : block->alloc_buffers) {
-        TVM_FFI_ICHECK(buffer->IsInstance<BufferNode>());
-        buffer_data_to_buffer_.Set(buffer->data, buffer);
+        TVM_FFI_ICHECK(buffer->IsInstance<BufferTypeNode>());
+        buffer_data_to_buffer_.Set(buffer.var(), buffer);
       }
       pipeline_body = block->body;
       pipeline_allocs = block->alloc_buffers;
@@ -1129,7 +1169,7 @@ class PipelineInjector : private StmtExprMutator {
             nested_pipeline_block->match_buffers.empty());  // match_buffer should have been lowered
         for (const auto& buffer : nested_pipeline_block->alloc_buffers) {
           pipeline_allocs.push_back(buffer);
-          buffer_data_to_buffer_.Set(buffer->data, buffer);
+          buffer_data_to_buffer_.Set(buffer.var(), buffer);
         }
         const auto* nested_seq = nested_pipeline_block->body.as<SeqStmtNode>();
         for (size_t j = 0; j < nested_seq->seq.size(); j++) {
@@ -1141,9 +1181,9 @@ class PipelineInjector : private StmtExprMutator {
     }
 
     auto pipeline_stages =
-        Downcast<ffi::Array<Integer>>(op->annotations.at(s_tir::attr::software_pipeline_stage));
+        op->annotations.at(s_tir::attr::software_pipeline_stage).as_or_throw<ffi::Array<int64_t>>();
     auto pipeline_orders =
-        Downcast<ffi::Array<Integer>>(op->annotations.at(s_tir::attr::software_pipeline_order));
+        op->annotations.at(s_tir::attr::software_pipeline_order).as_or_throw<ffi::Array<int64_t>>();
     TVM_FFI_ICHECK_EQ(pipeline_stages.size(), original_order.size())
         << "PrimFunc " << global_symbol_ << " has original order "
         << original_order.Map([](const auto& block) { return block->name_hint; })
@@ -1155,8 +1195,8 @@ class PipelineInjector : private StmtExprMutator {
 
     std::unordered_set<int> pipeline_async_stages;
     if (auto annot = op->annotations.Get(s_tir::attr::software_pipeline_async_stages)) {
-      for (auto s : Downcast<ffi::Array<Integer>>(annot.value())) {
-        pipeline_async_stages.insert(s->value);
+      for (int64_t s : annot.value().as_or_throw<ffi::Array<int64_t>>()) {
+        pipeline_async_stages.insert(static_cast<int>(s));
       }
     }
 
@@ -1171,11 +1211,10 @@ class PipelineInjector : private StmtExprMutator {
     }
 
     for (size_t i = 0; i < pipeline_stages.size(); i++) {
-      int stage = static_cast<int>(pipeline_stages[i]->value);
+      int stage = static_cast<int>(pipeline_stages[i]);
       bool is_async = pipeline_async_stages.find(stage) != pipeline_async_stages.end();
       PipelineAnnotation stage_order{stage,
-                                     /*order=*/static_cast<int>(pipeline_orders[i]->value),
-                                     is_async};
+                                     /*order=*/static_cast<int>(pipeline_orders[i]), is_async};
       pipeline_info.emplace(original_order[i], stage_order);
     }
 
@@ -1189,7 +1228,7 @@ class PipelineInjector : private StmtExprMutator {
     if (const auto* realize = op->body.as<SBlockRealizeNode>()) {
       const auto& block = realize->block;
       for (const auto& buffer : block->alloc_buffers) {
-        buffer_data_to_buffer_.erase(buffer->data);
+        buffer_data_to_buffer_.erase(buffer.var());
       }
     }
     return pipeline;
@@ -1200,8 +1239,8 @@ class PipelineInjector : private StmtExprMutator {
    * \param n The block pointer to which the buffer allocations are added.
    * \param alloc_buffers The buffer allocations to be added.
    */
-  void AddAllocBuffers(SBlockNode* n, const ffi::Array<Buffer> alloc_buffers) {
-    for (const Buffer& alloc_buffer : alloc_buffers) {
+  void AddAllocBuffers(SBlockNode* n, const ffi::Array<BufferVar> alloc_buffers) {
+    for (const BufferVar& alloc_buffer : alloc_buffers) {
       n->alloc_buffers.push_back(alloc_buffer);
       Region region;
       region.reserve(alloc_buffer->shape.size());
@@ -1214,22 +1253,22 @@ class PipelineInjector : private StmtExprMutator {
 
   Stmt VisitStmt_(const SBlockNode* op) final {
     for (const auto& buffer : op->alloc_buffers) {
-      buffer_data_to_buffer_.Set(buffer->data, buffer);
+      buffer_data_to_buffer_.Set(buffer.var(), buffer);
     }
 
     auto it = op->annotations.find(s_tir::attr::double_buffer_scope);
     if (it != op->annotations.end()) {
-      int buffer_index = Downcast<Integer>((*it).second).IntValue();
+      int buffer_index = static_cast<int>((*it).second.cast<IntImm>()->value);
       TVM_FFI_CHECK(buffer_index >= 0 && static_cast<size_t>(buffer_index) < op->writes.size(),
                     ValueError)
           << "Index of the buffer exceeds the size of the write regions of the block. ("
           << buffer_index << " vs. " << op->writes.size() << ")";
       double_buffers.insert(op->writes[buffer_index]->buffer);
     }
-    SBlock block = Downcast<SBlock>(StmtExprMutator::VisitStmt_(op));
+    SBlock block = StmtExprMutator::VisitStmt_(op).as_or_throw<SBlock>();
 
     for (const auto& buffer : op->alloc_buffers) {
-      buffer_data_to_buffer_.erase(buffer->data);
+      buffer_data_to_buffer_.erase(buffer.var());
     }
     return block;
   }
@@ -1251,9 +1290,9 @@ class PipelineInjector : private StmtExprMutator {
     return false;
   }
 
-  ffi::Map<Var, Buffer> buffer_data_to_buffer_;
+  ffi::Map<Var, BufferVar> buffer_data_to_buffer_;
   std::unordered_map<const VarNode*, FragmentInfo> fragment_info_;
-  std::unordered_set<Buffer, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> double_buffers;
+  std::unordered_set<BufferVar, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> double_buffers;
   ffi::Optional<ffi::String> global_symbol_;
 };
 

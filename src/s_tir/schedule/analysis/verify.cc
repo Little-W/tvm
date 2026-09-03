@@ -22,6 +22,7 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 
 class SRefTreeVerifier : public StmtVisitor {
@@ -75,7 +76,7 @@ class SRefTreeVerifier : public StmtVisitor {
         << (sref->parent ? ffi::Optional<Stmt>(ffi::GetRef<Stmt>(sref->parent->stmt))
                          : ffi::Optional<Stmt>(std::nullopt));
     ancestors_.push_back(sref.operator->());
-    if (block->init.defined()) {
+    if (block->init.has_value()) {
       ++init_block_depth_;
       VisitStmt(block->init.value());
       --init_block_depth_;

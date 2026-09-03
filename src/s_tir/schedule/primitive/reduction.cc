@@ -18,11 +18,13 @@
  */
 #include <tvm/ffi/cast.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/te/operation.h>
 
 #include "../utils.h"
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 
 /*!
@@ -43,7 +45,7 @@ class DecomposeReductionBlockReplacer : public StmtMutator {
                                            Stmt decomposed_body, SBlock old_reduction_block) {
     DecomposeReductionBlockReplacer replacer(std::move(target_loop), std::move(decomposed_body),
                                              std::move(old_reduction_block));
-    return std::make_pair(Downcast<SBlock>(replacer(std::move(old_scope_root))),
+    return std::make_pair(replacer(std::move(old_scope_root)).as_or_throw<SBlock>(),
                           replacer.new_reduction_block_);
   }
 
@@ -70,7 +72,7 @@ class DecomposeReductionBlockReplacer : public StmtMutator {
       p_new_block->init = std::nullopt;
       // Add write regions back to read regions in update block.
       ffi::Array<BufferRegion> new_reads;
-      std::unordered_set<const BufferNode*> read_bufs;
+      std::unordered_set<const VarNode*> read_bufs;
       for (const BufferRegion& read_access : block->reads) {
         read_bufs.insert(read_access->buffer.get());
       }
@@ -157,23 +159,17 @@ class LoopHeightError : public ScheduleError {
   SBlock block_;
 };
 
-PrimExpr RemakePredicate(PrimExpr pred, const std::unordered_set<const VarNode*>& discarded_loops) {
-  if (is_one(pred)) return Bool(true);
-  PrimExpr new_pred = Bool(true);
-  auto f = [&](const VarNode* var) { return discarded_loops.count(var); };
-  arith::PVar<PrimExpr> lhs, rhs, rest;
-  for (;;) {
-    if ((rest && (lhs < rhs)).Match(pred)) {
-      if (!UsesVar(lhs.Eval(), f)) new_pred = new_pred && (lhs.Eval() < rhs.Eval());
-      pred = rest.Eval();
-    } else if ((lhs < rhs).Match(pred)) {
-      if (!UsesVar(lhs.Eval(), f)) new_pred = new_pred && (lhs.Eval() < rhs.Eval());
-      break;
-    } else {
-      TVM_FFI_ICHECK(false) << "Unexpected predicate for reduction block";
-    }
+PrimExpr RewriteInitPredicate(PrimExpr pred,
+                              const std::unordered_set<const VarNode*>& discarded_loops) {
+  if (is_one(pred)) return IntImm::Bool(true);
+  if (const auto* and_node = pred.as<AndNode>()) {
+    return RewriteInitPredicate(and_node->a, discarded_loops) &&
+           RewriteInitPredicate(and_node->b, discarded_loops);
   }
-  return new_pred;
+  auto uses_discarded_loop = [&discarded_loops](const VarNode* var) {
+    return discarded_loops.count(var);
+  };
+  return UsesVar(pred, uses_discarded_loop) ? IntImm::Bool(true) : pred;
 }
 
 StmtSRef DecomposeReduction(ScheduleState self, const StmtSRef& block_sref,
@@ -225,7 +221,7 @@ StmtSRef DecomposeReduction(ScheduleState self, const StmtSRef& block_sref,
     }
     // Create a new block var
     IterVar new_iter_var(/*dom=*/iter_var->dom,
-                         /*var=*/iter_var->var.copy_with_suffix(""),
+                         /*var=*/iter_var->var.CopyWithSuffix(""),
                          /*iter_type=*/iter_var->iter_type,
                          /*thread_tag=*/iter_var->thread_tag);
     // Add a block var and its binding
@@ -257,15 +253,17 @@ StmtSRef DecomposeReduction(ScheduleState self, const StmtSRef& block_sref,
       discarded = false;
       break;
     }
-    if (discarded) discarded_loops.insert(loop_var);
+    if (discarded) {
+      discarded_loops.insert(loop_var);
+    }
     // Only scan loops not higher than the given loop
     if (loops[i].same_as(loop_sref)) {
       break;
     }
   }
-  // Step 4. After scanning loops, make a new predicate in the init block realize
-  //         We discard predicate that is related to discarded loops
-  init_realize->predicate = RemakePredicate(realize->predicate, discarded_loops);
+  // Step 4. Derive the predicate for the init block realize.  Omit conjunction clauses that
+  //         depend on discarded loops.
+  init_realize->predicate = RewriteInitPredicate(realize->predicate, discarded_loops);
   // Step 5. Create new loops above init block
   std::unordered_map<Var, Var> loop_var_map;
   Stmt body = SBlockRealize(init_realize);
@@ -273,12 +271,12 @@ StmtSRef DecomposeReduction(ScheduleState self, const StmtSRef& block_sref,
     For old_loop = ffi::GetRef<For>(TVM_SREF_TO_FOR(loops[i]));
     // Create a new equivalent to the chosen loop
     Var old_loop_var = old_loop->loop_var;
-    Var new_loop_var = old_loop_var.copy_with_suffix("_init");
+    PrimVar new_loop_var = old_loop->loop_var.CopyWithSuffix("_init");
     loop_var_map[old_loop_var] = new_loop_var;
     ffi::Optional<IterVar> opt_thread_binding = old_loop->thread_binding;
     if (opt_thread_binding) {
       auto thread_binding = opt_thread_binding.value();
-      auto new_var = thread_binding->var.copy_with_suffix("");
+      auto new_var = thread_binding->var.CopyWithSuffix("");
       thread_binding.CopyOnWrite()->var = new_var;
       opt_thread_binding = thread_binding;
     }
@@ -307,7 +305,7 @@ StmtSRef DecomposeReduction(ScheduleState self, const StmtSRef& block_sref,
  * \brief A structure used for registering new commutative reducers, and store all the registered
  * reducers. The reducers are preserved in a list, in the form of "reducer-getter function". When
  * invoking a reducer-getter function with a specific datatype, the reducer-getter will return the
- * CommReducer of the corresponding reduction pattern and the specific datatype
+ * te::CommReducer of the corresponding reduction pattern and the specific datatype
  */
 struct ReducerRegistry {
   ReducerRegistry()
@@ -315,90 +313,113 @@ struct ReducerRegistry {
             CreateReducerGetter(
                 /*n_buffers=*/1,
                 [](const ffi::Array<Var>& x, const ffi::Array<Var>& y) {
-                  return ffi::Array<PrimExpr>{x[0] + y[0]};
+                  return ffi::Array<PrimExpr>{x[0].as_or_throw<PrimExpr>() +
+                                              y[0].as_or_throw<PrimExpr>()};
                 },
                 [](const ffi::Array<PrimExpr>& values) {
-                  return ffi::Array<PrimExpr>{make_const(values[0]->dtype, 0)};
+                  return ffi::Array<PrimExpr>{MakeConst(values[0].ty(), 0)};
                 }),
             CreateReducerGetter(
                 /*n_buffers=*/1,
                 [](const ffi::Array<Var>& x, const ffi::Array<Var>& y) {
-                  return ffi::Array<PrimExpr>{x[0] * y[0]};
+                  return ffi::Array<PrimExpr>{x[0].as_or_throw<PrimExpr>() *
+                                              y[0].as_or_throw<PrimExpr>()};
                 },
                 [](const ffi::Array<PrimExpr>& values) {
-                  return ffi::Array<PrimExpr>{make_const(values[0]->dtype, 1)};
+                  return ffi::Array<PrimExpr>{MakeConst(values[0].ty(), 1)};
                 }),
             CreateReducerGetter(
                 /*n_buffers=*/1,
                 [](const ffi::Array<Var>& x, const ffi::Array<Var>& y) {
-                  return ffi::Array<PrimExpr>{min(x[0], y[0])};
+                  return ffi::Array<PrimExpr>{
+                      min(x[0].as_or_throw<PrimExpr>(), y[0].as_or_throw<PrimExpr>())};
                 },
                 [](const ffi::Array<PrimExpr>& values) {
-                  return ffi::Array<PrimExpr>{max_value(values[0]->dtype)};
+                  return ffi::Array<PrimExpr>{max_value(values[0].ty())};
                 }),
             CreateReducerGetter(
                 /*n_buffers=*/1,
                 [](const ffi::Array<Var>& x, const ffi::Array<Var>& y) {
-                  return ffi::Array<PrimExpr>{max(x[0], y[0])};
+                  return ffi::Array<PrimExpr>{
+                      max(x[0].as_or_throw<PrimExpr>(), y[0].as_or_throw<PrimExpr>())};
                 },
                 [](const ffi::Array<PrimExpr>& values) {
-                  return ffi::Array<PrimExpr>{min_value(values[0]->dtype)};
+                  return ffi::Array<PrimExpr>{min_value(values[0].ty())};
                 }),
             CreateReducerGetter(
                 /*n_buffers=*/2,
                 [](const ffi::Array<Var>& x, const ffi::Array<Var>& y) {
-                  return ffi::Array<PrimExpr>{x[0] + y[0], x[1] + y[1]};
+                  return ffi::Array<PrimExpr>{
+                      x[0].as_or_throw<PrimExpr>() + y[0].as_or_throw<PrimExpr>(),
+                      x[1].as_or_throw<PrimExpr>() + y[1].as_or_throw<PrimExpr>()};
                 },
                 [](const ffi::Array<PrimExpr>& values) {
-                  return ffi::Array<PrimExpr>{make_const(values[0]->dtype, 0),
-                                              make_const(values[1]->dtype, 0)};
-                }),
-            CreateReducerGetter(
-                /*n_buffers=*/2,
-                [](const ffi::Array<Var>& x, const ffi::Array<Var>& y) {
-                  PrimExpr idx = Select(x[1] >= y[1], x[0], y[0]);
-                  PrimExpr val = Select(x[1] >= y[1], x[1], y[1]);
-                  return ffi::Array<PrimExpr>{idx, val};
-                },
-                [](const ffi::Array<PrimExpr>& values) {
-                  return ffi::Array<PrimExpr>{make_const(values[0]->dtype, -1),
-                                              min_value(values[1]->dtype)};
+                  return ffi::Array<PrimExpr>{MakeConst(values[0].ty(), 0),
+                                              MakeConst(values[1].ty(), 0)};
                 }),
             CreateReducerGetter(
                 /*n_buffers=*/2,
                 [](const ffi::Array<Var>& x, const ffi::Array<Var>& y) {
                   PrimExpr idx =
-                      Select(Or(greater(x[1], y[1]), And(equal(x[1], y[1]), less(x[0], y[0]))),
-                             x[0], y[0]);
-                  PrimExpr val = Select(greater(x[1], y[1]), x[1], y[1]);
+                      Select(x[1].as_or_throw<PrimExpr>() >= y[1].as_or_throw<PrimExpr>(),
+                             x[0].as_or_throw<PrimExpr>(), y[0].as_or_throw<PrimExpr>());
+                  PrimExpr val =
+                      Select(x[1].as_or_throw<PrimExpr>() >= y[1].as_or_throw<PrimExpr>(),
+                             x[1].as_or_throw<PrimExpr>(), y[1].as_or_throw<PrimExpr>());
                   return ffi::Array<PrimExpr>{idx, val};
                 },
                 [](const ffi::Array<PrimExpr>& values) {
-                  return ffi::Array<PrimExpr>{make_const(values[0]->dtype, -1),
-                                              min_value(values[1]->dtype)};
-                }),
-            CreateReducerGetter(
-                /*n_buffers=*/2,
-                [](const ffi::Array<Var>& x, const ffi::Array<Var>& y) {
-                  PrimExpr idx = Select(x[1] <= y[1], x[0], y[0]);
-                  PrimExpr val = Select(x[1] <= y[1], x[1], y[1]);
-                  return ffi::Array<PrimExpr>{idx, val};
-                },
-                [](const ffi::Array<PrimExpr>& values) {
-                  return ffi::Array<PrimExpr>{make_const(values[0]->dtype, -1),
-                                              max_value(values[1]->dtype)};
+                  return ffi::Array<PrimExpr>{MakeConst(values[0].ty(), -1),
+                                              min_value(values[1].ty())};
                 }),
             CreateReducerGetter(
                 /*n_buffers=*/2,
                 [](const ffi::Array<Var>& x, const ffi::Array<Var>& y) {
                   PrimExpr idx = Select(
-                      Or(less(x[1], y[1]), And(equal(x[1], y[1]), less(x[0], y[0]))), x[0], y[0]);
-                  PrimExpr val = Select(less(x[1], y[1]), x[1], y[1]);
+                      Or(greater(x[1].as_or_throw<PrimExpr>(), y[1].as_or_throw<PrimExpr>()),
+                         And(equal(x[1].as_or_throw<PrimExpr>(), y[1].as_or_throw<PrimExpr>()),
+                             less(x[0].as_or_throw<PrimExpr>(), y[0].as_or_throw<PrimExpr>()))),
+                      x[0].as_or_throw<PrimExpr>(), y[0].as_or_throw<PrimExpr>());
+                  PrimExpr val =
+                      Select(greater(x[1].as_or_throw<PrimExpr>(), y[1].as_or_throw<PrimExpr>()),
+                             x[1].as_or_throw<PrimExpr>(), y[1].as_or_throw<PrimExpr>());
                   return ffi::Array<PrimExpr>{idx, val};
                 },
                 [](const ffi::Array<PrimExpr>& values) {
-                  return ffi::Array<PrimExpr>{make_const(values[0]->dtype, -1),
-                                              max_value(values[1]->dtype)};
+                  return ffi::Array<PrimExpr>{MakeConst(values[0].ty(), -1),
+                                              min_value(values[1].ty())};
+                }),
+            CreateReducerGetter(
+                /*n_buffers=*/2,
+                [](const ffi::Array<Var>& x, const ffi::Array<Var>& y) {
+                  PrimExpr idx =
+                      Select(x[1].as_or_throw<PrimExpr>() <= y[1].as_or_throw<PrimExpr>(),
+                             x[0].as_or_throw<PrimExpr>(), y[0].as_or_throw<PrimExpr>());
+                  PrimExpr val =
+                      Select(x[1].as_or_throw<PrimExpr>() <= y[1].as_or_throw<PrimExpr>(),
+                             x[1].as_or_throw<PrimExpr>(), y[1].as_or_throw<PrimExpr>());
+                  return ffi::Array<PrimExpr>{idx, val};
+                },
+                [](const ffi::Array<PrimExpr>& values) {
+                  return ffi::Array<PrimExpr>{MakeConst(values[0].ty(), -1),
+                                              max_value(values[1].ty())};
+                }),
+            CreateReducerGetter(
+                /*n_buffers=*/2,
+                [](const ffi::Array<Var>& x, const ffi::Array<Var>& y) {
+                  PrimExpr idx = Select(
+                      Or(less(x[1].as_or_throw<PrimExpr>(), y[1].as_or_throw<PrimExpr>()),
+                         And(equal(x[1].as_or_throw<PrimExpr>(), y[1].as_or_throw<PrimExpr>()),
+                             less(x[0].as_or_throw<PrimExpr>(), y[0].as_or_throw<PrimExpr>()))),
+                      x[0].as_or_throw<PrimExpr>(), y[0].as_or_throw<PrimExpr>());
+                  PrimExpr val =
+                      Select(less(x[1].as_or_throw<PrimExpr>(), y[1].as_or_throw<PrimExpr>()),
+                             x[1].as_or_throw<PrimExpr>(), y[1].as_or_throw<PrimExpr>());
+                  return ffi::Array<PrimExpr>{idx, val};
+                },
+                [](const ffi::Array<PrimExpr>& values) {
+                  return ffi::Array<PrimExpr>{MakeConst(values[0].ty(), -1),
+                                              max_value(values[1].ty())};
                 })} {}
 
   static void RegisterReducer(
@@ -409,24 +430,32 @@ struct ReducerRegistry {
         n_buffers, std::move(combiner_getter), std::move(identity_getter)));
   }
 
-  static ffi::TypedFunction<ffi::Optional<CommReducer>(ffi::Array<PrimExpr>)> CreateReducerGetter(
+  static ffi::TypedFunction<ffi::Optional<te::CommReducer>(ffi::Array<PrimExpr>)>
+  CreateReducerGetter(
       int n_buffers,
       ffi::TypedFunction<ffi::Array<PrimExpr>(ffi::Array<Var>, ffi::Array<Var>)> combiner_getter,
       ffi::TypedFunction<ffi::Array<PrimExpr>(ffi::Array<PrimExpr>)> identity_getter) {
     return [n_buffers,                                     //
             combiner_getter = std::move(combiner_getter),  //
             identity_getter = std::move(identity_getter)   //
-    ](ffi::Array<PrimExpr> values) -> ffi::Optional<CommReducer> {
+    ](ffi::Array<PrimExpr> values) -> ffi::Optional<te::CommReducer> {
       if (static_cast<int>(values.size()) != n_buffers) {
         return std::nullopt;
       }
-      ffi::Array<Var> lhs;
-      ffi::Array<Var> rhs;
+      ffi::Array<PrimVar> lhs;
+      ffi::Array<PrimVar> rhs;
+      ffi::Array<Var> callback_lhs;
+      ffi::Array<Var> callback_rhs;
       for (int i = 0; i < n_buffers; ++i) {
-        lhs.push_back(Var("x" + std::to_string(i), values[i]->dtype));
-        rhs.push_back(Var("y" + std::to_string(i), values[i]->dtype));
+        PrimVar lhs_var("x" + std::to_string(i), values[i].ty());
+        PrimVar rhs_var("y" + std::to_string(i), values[i].ty());
+        lhs.push_back(lhs_var);
+        rhs.push_back(rhs_var);
+        callback_lhs.push_back(lhs_var);
+        callback_rhs.push_back(rhs_var);
       }
-      return CommReducer(lhs, rhs, combiner_getter(lhs, rhs), identity_getter(values));
+      return te::CommReducer(lhs, rhs, combiner_getter(callback_lhs, callback_rhs),
+                             identity_getter(values));
     };
   }
 
@@ -435,10 +464,11 @@ struct ReducerRegistry {
     return &instance;
   }
 
-  std::vector<ffi::TypedFunction<ffi::Optional<CommReducer>(ffi::Array<PrimExpr>)>> reducer_getters;
+  std::vector<ffi::TypedFunction<ffi::Optional<te::CommReducer>(ffi::Array<PrimExpr>)>>
+      reducer_getters;
 };
 
-std::vector<ffi::TypedFunction<ffi::Optional<CommReducer>(ffi::Array<PrimExpr>)>>
+std::vector<ffi::TypedFunction<ffi::Optional<te::CommReducer>(ffi::Array<PrimExpr>)>>
 GetReducerGetters() {
   return ReducerRegistry::Global()->reducer_getters;
 }
@@ -470,7 +500,7 @@ class NotSerialLoopKindError : public ScheduleError {
 
 class FactorAxisOutOfRangeError : public ScheduleError {
  public:
-  explicit FactorAxisOutOfRangeError(IRModule mod, Buffer buffer, int factor_axis)
+  explicit FactorAxisOutOfRangeError(IRModule mod, BufferVar buffer, int factor_axis)
       : mod_(std::move(mod)), buffer_(std::move(buffer)), factor_axis_(factor_axis) {}
 
   ffi::String FastErrorString() const final {
@@ -481,7 +511,7 @@ class FactorAxisOutOfRangeError : public ScheduleError {
   ffi::String DetailRenderTemplate() const final {
     std::ostringstream os;
     int ndim = static_cast<int>(buffer_->shape.size());
-    os << "The write buffer " << buffer_->name << " has " << ndim
+    os << "The write buffer " << buffer_.name() << " has " << ndim
        << " dimension(s), so `factor_axis` is required to be in [" << -(ndim + 1) << ", " << ndim
        << "] for rfactor. However, the input `factor_axis` is " << factor_axis_
        << ", which is out of the expected range";
@@ -491,7 +521,7 @@ class FactorAxisOutOfRangeError : public ScheduleError {
   IRModule mod() const final { return mod_; }
   ffi::Array<ffi::ObjectRef> LocationsOfInterest() const final { return {}; }
 
-  static int CheckAndUpdate(const IRModule& mod, const Buffer& buffer, int factor_axis) {
+  static int CheckAndUpdate(const IRModule& mod, const BufferVar& buffer, int factor_axis) {
     int ndim = static_cast<int>(buffer->shape.size());
     if (factor_axis < -(ndim + 1) || factor_axis > ndim) {
       throw FactorAxisOutOfRangeError(mod, buffer, factor_axis);
@@ -504,7 +534,7 @@ class FactorAxisOutOfRangeError : public ScheduleError {
   }
 
   IRModule mod_;
-  Buffer buffer_;
+  BufferVar buffer_;
   int factor_axis_;
 };
 
@@ -624,20 +654,18 @@ std::unordered_map<const VarNode*, For> GetLoopVar2LoopMap(const ffi::Array<For>
  * \param rf_loop The rfactor loop
  * \return The new created intermediate rfactor buffer
  */
-ffi::Array<Buffer> CreateRFactorBuffers(const ffi::Array<BufferStore>& buf_stores, int factor_axis,
-                                        const ForNode* rf_loop) {
-  ffi::Array<Buffer> rf_buffers;
+ffi::Array<BufferVar> CreateRFactorBuffers(const ffi::Array<BufferStore>& buf_stores,
+                                           int factor_axis, const ForNode* rf_loop) {
+  ffi::Array<BufferVar> rf_buffers;
   rf_buffers.reserve(buf_stores.size());
   for (const BufferStore& buf_store : buf_stores) {
-    Buffer buffer = buf_store->buffer;
+    BufferVar buffer = buf_store->buffer;
     ffi::Array<PrimExpr> rf_shape = buffer->shape;
     rf_shape.insert(rf_shape.begin() + factor_axis, rf_loop->extent);
 
-    ffi::ObjectPtr<BufferNode> n = ffi::make_object<BufferNode>(*buffer.get());
+    ffi::ObjectPtr<BufferTypeNode> n = CopyBufferType(buffer);
     n->shape = rf_shape;
-    n->name = buffer->name + ".rf";
-    n->data = buffer->data.copy_with_suffix(".rf");
-    rf_buffers.push_back(Buffer(n));
+    rf_buffers.push_back(RebuildBufferVar(buffer, std::move(n), buffer.name() + ".rf"));
   }
   return rf_buffers;
 }
@@ -653,8 +681,8 @@ ffi::Array<Buffer> CreateRFactorBuffers(const ffi::Array<BufferStore>& buf_store
 class BaseBlockCreator {
  public:
   explicit BaseBlockCreator(SBlockRealize old_block_realize, For rf_loop,
-                            ffi::Array<BufferStore> old_reduction_updates, CommReducer reducer,
-                            ffi::Array<Buffer> rf_buffers, bool is_rf_block)
+                            ffi::Array<BufferStore> old_reduction_updates, te::CommReducer reducer,
+                            ffi::Array<BufferVar> rf_buffers, bool is_rf_block)
       : old_block_realize_(std::move(old_block_realize)),
         rf_loop_(std::move(rf_loop)),
         old_reduction_updates_(std::move(old_reduction_updates)),
@@ -687,13 +715,13 @@ class BaseBlockCreator {
     PreProcess();
     Stmt block_body = Substitute(CreateBlockBody(has_reduce_iter), var_map_);
     ffi::Optional<Stmt> block_init = CreateBlockInit(has_reduce_iter);
-    if (block_init.defined()) {
+    if (block_init.has_value()) {
       block_init = Substitute(block_init.value(), var_map_);
     }
     CreateReadWriteRegions();
 
     ffi::String new_block_name = old_block_realize_->block->name_hint;
-    PrimExpr predicate = const_true();
+    PrimExpr predicate = IntImm::Bool(true);
     if (is_rf_block_) {
       new_block_name = new_block_name + "_rf";
       predicate = old_block_realize_->predicate;
@@ -741,9 +769,10 @@ class BaseBlockCreator {
     ffi::Array<Var> let_vars;
     let_vars.reserve(n_buffers_);
     for (int i = 0; i < n_buffers_; ++i) {
-      Var var("v_" + update_buffers_[i]->name, PrimType(stored_values[i]->dtype));
+      Var var("v_" + update_buffers_[i].name(), stored_values[i].ty());
       let_vars.push_back(var);
-      buf_stores.push_back(BufferStore(update_buffers_[i], var, update_indices_[i]));
+      buf_stores.push_back(
+          BufferStore(update_buffers_[i], var.as_or_throw<PrimExpr>(), update_indices_[i]));
     }
     ffi::Array<Stmt> stmts;
     for (int i = 0; i < n_buffers_; ++i) {
@@ -787,9 +816,9 @@ class BaseBlockCreator {
   /*! \brief The update BufferStores of the old block */
   ffi::Array<BufferStore> old_reduction_updates_;
   /*! \brief The matched commutative reducer */
-  CommReducer reducer_;
+  te::CommReducer reducer_;
   /*! \brief The intermediate rfactor buffers */
-  ffi::Array<Buffer> rf_buffers_;
+  ffi::Array<BufferVar> rf_buffers_;
   /*! \brief The number of rfactor buffers. */
   const int n_buffers_;
   /*!
@@ -805,7 +834,7 @@ class BaseBlockCreator {
   /*! \brief The new block iter bindings of the new created block-realize */
   std::vector<PrimExpr> iter_values_;
   /*! \brief The buffers updated in this block */
-  ffi::Array<Buffer> update_buffers_;
+  ffi::Array<BufferVar> update_buffers_;
   /*! \brief The indices of the buffers updated in this block, respectively */
   ffi::Array<ffi::Array<PrimExpr>> update_indices_;
   /*! \brief The LHS values of the reduction in this block */
@@ -843,8 +872,8 @@ class BaseBlockCreator {
 class RFactorBlockCreator : public BaseBlockCreator {
  public:
   explicit RFactorBlockCreator(SBlockRealize old_block_realize, For rf_loop,
-                               ffi::Array<BufferStore> old_reduction_updates, CommReducer reducer,
-                               ffi::Array<Buffer> rf_buffers,
+                               ffi::Array<BufferStore> old_reduction_updates,
+                               te::CommReducer reducer, ffi::Array<BufferVar> rf_buffers,
                                std::unordered_map<const VarNode*, For> loop_vars2loop,
                                int factor_axis, ffi::Array<PrimExpr> combiner_rhs)
       : BaseBlockCreator(std::move(old_block_realize), std::move(rf_loop),
@@ -858,7 +887,7 @@ class RFactorBlockCreator : public BaseBlockCreator {
   void CreateAdditionalIter() final {
     // Create a new data parallel block iter for the rfactor loop.
     additional_iter_ =
-        IterVarFromLoop(rf_loop_, "v" + rf_loop_->loop_var->name_hint, IterVarType::kDataPar);
+        IterVarFromLoop(rf_loop_, "v" + rf_loop_->loop_var->name, IterVarType::kDataPar);
     loop_var2block_binding_[rf_loop_->loop_var.get()] = additional_iter_->var;
     iter_vars_.push_back(additional_iter_);
     iter_values_.push_back(rf_loop_->loop_var);
@@ -892,10 +921,10 @@ class RFactorBlockCreator : public BaseBlockCreator {
         // We haven't created the new block iter for `var`. So here we create it, append it
         // and its binding to `rf_block_iter_vars` and `rf_block_iter_values` respectively.
         IterVar new_iter_var =
-            IterVarFromLoop(loop, "v" + loop->loop_var->name_hint, IterVarType::kCommReduce);
+            IterVarFromLoop(loop, "v" + loop->loop_var->name, IterVarType::kCommReduce);
         loop_var2block_binding_[var.get()] = new_iter_var->var;
         iter_vars_.push_back(new_iter_var);
-        iter_values_.push_back(var);
+        iter_values_.push_back(var.as_or_throw<PrimExpr>());
       }
     }
     // Substitute the original binding with new block iters. Store the result expression
@@ -917,7 +946,7 @@ class RFactorBlockCreator : public BaseBlockCreator {
   }
 
   void CreateReadWriteRegions() final {
-    ffi::Map<Buffer, Buffer> buffer_map;
+    ffi::Map<BufferVar, BufferVar> buffer_map;
     for (int i = 0; i < n_buffers_; ++i) {
       buffer_map.Set(old_reduction_updates_[i]->buffer, rf_buffers_[i]);
     }
@@ -930,11 +959,11 @@ class RFactorBlockCreator : public BaseBlockCreator {
     write_regions_.reserve(old_block->writes.size());
     for (const BufferRegion& write_region : old_block->writes) {
       ffi::Array<Range> region = write_region->region;
-      region.insert(region.begin() + factor_axis_,
-                    Range::FromMinExtent(additional_iter_->var,
-                                         make_const(additional_iter_->var.dtype(), 1)));
-      ffi::Optional<Buffer> rf_buffer = buffer_map.Get(write_region->buffer);
-      TVM_FFI_ICHECK(rf_buffer.defined());
+      region.insert(
+          region.begin() + factor_axis_,
+          Range::FromMinExtent(additional_iter_->var, IntImm(additional_iter_->var.ty(), 1)));
+      ffi::Optional<BufferVar> rf_buffer = buffer_map.Get(write_region->buffer);
+      TVM_FFI_ICHECK(rf_buffer.has_value());
       write_regions_.push_back(BufferRegion(rf_buffer.value(), Substitute(region, var_map_)));
     }
   }
@@ -968,9 +997,9 @@ class RFactorBlockCreator : public BaseBlockCreator {
 class WriteBackBlockCreator : public BaseBlockCreator {
  public:
   explicit WriteBackBlockCreator(SBlockRealize old_block_realize, For rf_loop,
-                                 ffi::Array<BufferStore> old_reduction_updates, CommReducer reducer,
-                                 ffi::Array<Buffer> rf_buffers, IterVar rf_additional_iter,
-                                 ffi::Array<PrimExpr> combiner_lhs,
+                                 ffi::Array<BufferStore> old_reduction_updates,
+                                 te::CommReducer reducer, ffi::Array<BufferVar> rf_buffers,
+                                 IterVar rf_additional_iter, ffi::Array<PrimExpr> combiner_lhs,
                                  ffi::Array<PrimExpr> rf_buf_access_indices)
       : BaseBlockCreator(std::move(old_block_realize), std::move(rf_loop),
                          std::move(old_reduction_updates), std::move(reducer),
@@ -986,7 +1015,7 @@ class WriteBackBlockCreator : public BaseBlockCreator {
   void CreateAdditionalIter() final {
     // Create a new reduction block iter for the rfactor loop.
     IterVar wb_new_block_iter =
-        IterVarFromLoop(rf_loop_, "v" + rf_loop_->loop_var->name_hint, kCommReduce);
+        IterVarFromLoop(rf_loop_, "v" + rf_loop_->loop_var->name, kCommReduce);
     iter_vars_.push_back(wb_new_block_iter);
     iter_values_.push_back(rf_loop_->loop_var);
     var_map_.Set(rf_additional_iter_->var, wb_new_block_iter->var);
@@ -995,7 +1024,7 @@ class WriteBackBlockCreator : public BaseBlockCreator {
   void CreateNormalIters(int idx) final {
     IterVar old_block_iter = old_block_realize_->block->iter_vars[idx];
     if (old_block_iter->iter_type == IterVarType::kDataPar) {
-      iter_vars_.emplace_back(old_block_iter->dom, old_block_iter->var.copy_with_suffix(""),
+      iter_vars_.emplace_back(old_block_iter->dom, old_block_iter->var.CopyWithSuffix(""),
                               kDataPar);
       iter_values_.push_back(old_block_realize_->iter_values[idx]);
       var_map_.Set(old_block_iter->var, iter_vars_.back());
@@ -1020,14 +1049,15 @@ class WriteBackBlockCreator : public BaseBlockCreator {
   void CreateRegion(const ffi::Array<PrimExpr>& buf_loads, bool is_read) {
     ffi::Array<BufferRegion>& buf_regions = is_read ? read_regions_ : write_regions_;
     for (const PrimExpr& expr : buf_loads) {
-      const auto* buf_load = expr.as<BufferLoadNode>();
+      const auto* buf_load = expr.as<TensorLoadNode>();
       TVM_FFI_ICHECK(buf_load != nullptr);
       ffi::Array<Range> region;
       region.reserve(buf_load->indices.size());
       for (const PrimExpr& index : buf_load->indices) {
-        region.push_back(Range::FromMinExtent(index, make_const(index.dtype(), 1)));
+        region.push_back(Range::FromMinExtent(index, MakeConst(index.ty(), 1)));
       }
-      buf_regions.push_back(BufferRegion(buf_load->buffer, std::move(region)));
+      buf_regions.push_back(
+          BufferRegion(buf_load->source.as_or_throw<tvm::tirx::BufferVar>(), std::move(region)));
     }
   }
 
@@ -1054,7 +1084,7 @@ Stmt CreateLoopOutsideRfactorBlock(SBlockRealize rf_block_realize, const ffi::Ar
   new_loops.reserve(n_loops);
   new_loop_var_map.reserve(n_loops);
   for (const For& old_loop : loops) {
-    Var new_loop_var = old_loop->loop_var.copy_with_suffix("");
+    Var new_loop_var = old_loop->loop_var.CopyWithSuffix("");
     new_loop_var_map[old_loop->loop_var.get()] = new_loop_var;
   }
 
@@ -1074,7 +1104,7 @@ Stmt CreateLoopOutsideRfactorBlock(SBlockRealize rf_block_realize, const ffi::Ar
   Stmt rf_body = rf_block_realize;
   for (int i = n_loops - 1; i >= 0; --i) {
     ffi::ObjectPtr<ForNode> p_loop = ffi::make_object<ForNode>(*loops[i].get());
-    p_loop->loop_var = Downcast<Var>(new_loop_var_map[loops[i]->loop_var.get()]);
+    p_loop->loop_var = new_loop_var_map[loops[i]->loop_var.get()].as_or_throw<PrimVar>();
     p_loop->body = rf_body;
     rf_body = For(std::move(p_loop));
   }
@@ -1110,14 +1140,14 @@ class BlockReplacer : public StmtMutator {
                         SBlockRealize wb_block_realize, SBlockRealize old_block_realize,
                         For rf_loop, std::unordered_set<const VarNode*> reduce_loop_vars,
                         std::unordered_map<const VarNode*, For> loop_vars2loop,
-                        const ffi::Array<Buffer>& rf_buffers) {
+                        const ffi::Array<BufferVar>& rf_buffers) {
     BlockReplacer replacer(std::move(rf_body), std::move(outermost_loop),
                            std::move(wb_block_realize), std::move(old_block_realize),
                            std::move(rf_loop), std::move(reduce_loop_vars),
                            std::move(loop_vars2loop));
-    SBlock new_scope_root = Downcast<SBlock>(replacer(std::move(scope_root_block)));
+    SBlock new_scope_root = replacer(std::move(scope_root_block)).as_or_throw<SBlock>();
     SBlockNode* p = new_scope_root.CopyOnWrite();
-    for (const Buffer& rf_buffer : rf_buffers) {
+    for (const BufferVar& rf_buffer : rf_buffers) {
       p->alloc_buffers.push_back(rf_buffer);
     }
     return new_scope_root;
@@ -1234,7 +1264,7 @@ StmtSRef RFactor(ScheduleState self, const StmtSRef& rf_loop_sref, int factor_ax
   // will be used when constructing the rfactor block.
   ffi::Array<PrimExpr> init_values{nullptr};
   ffi::Array<BufferStore> updates{nullptr};
-  CommReducer reducer{nullptr};
+  te::CommReducer reducer{nullptr};
   ffi::Array<PrimExpr> combiner_lhs{nullptr};
   ffi::Array<PrimExpr> combiner_rhs{nullptr};
   std::tie(init_values, updates) = GetInitValuesAndUpdatesFromReductionBlock(self, block);
@@ -1254,7 +1284,7 @@ StmtSRef RFactor(ScheduleState self, const StmtSRef& rf_loop_sref, int factor_ax
 
   // Step 1. Create the intermediate buffer (a.k.a. rfactor buffer), which has an additional
   // dimension that specified by `factor_axis` and `rf_loop`.
-  ffi::Array<Buffer> rf_buffers = CreateRFactorBuffers(updates, factor_axis, rf_loop);
+  ffi::Array<BufferVar> rf_buffers = CreateRFactorBuffers(updates, factor_axis, rf_loop);
 
   // Step 2. Create the rfactor block.
   RFactorBlockCreator rf_block_creator(block_realize, ffi::GetRef<For>(rf_loop), updates, reducer,
@@ -1334,12 +1364,12 @@ struct RFactorTraits : public UnpackedInstTraits<RFactorTraits> {
   static constexpr size_t kNumAttrs = 1;
   static constexpr size_t kNumDecisions = 0;
 
-  static SBlockRV UnpackedApplyToSchedule(Schedule sch, LoopRV loop_rv, Integer factor_axis) {
+  static SBlockRV UnpackedApplyToSchedule(Schedule sch, LoopRV loop_rv, IntImm factor_axis) {
     return sch->RFactor(loop_rv, factor_axis->value);
   }
 
   static ffi::String UnpackedAsPython(ffi::Array<ffi::String> outputs, ffi::String loop_rv,
-                                      Integer factor_axis) {
+                                      IntImm factor_axis) {
     PythonAPICall py("rfactor");
     py.Input("loop", loop_rv);
     py.Input("factor_axis", factor_axis->value);

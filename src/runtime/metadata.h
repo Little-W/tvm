@@ -54,6 +54,8 @@ constexpr const char* kUseDynamicSharedMemoryTag = "tirx.use_dyn_shared_memory";
 constexpr const char* kUseProgramaticDependentLaunch = "tirx.use_programtic_dependent_launch";
 /*! \brief A tag to specify whether or not use cooperative launch */
 constexpr const char* kUseCooperativeLaunch = "tirx.use_cooperative_launch";
+/*! \brief A tag to launch with CUDA's statically required block dimension */
+constexpr const char* kUseRequiredBlockDimension = "tirx.use_required_block_dimension";
 
 }  // namespace launch_param
 
@@ -96,7 +98,8 @@ class FunctionInfoObj : public ffi::Object {
     auto sarg_types_arr = src.at("arg_types").cast<json::Array>();
     arg_types = ffi::Array<DLDataType>();
     for (size_t i = 0; i < sarg_types_arr.size(); ++i) {
-      arg_types.push_back(ffi::StringToDLDataType(std::string(sarg_types_arr[i].cast<ffi::String>())));
+      arg_types.push_back(
+          ffi::StringToDLDataType(std::string(sarg_types_arr[i].cast<ffi::String>())));
     }
     auto lt = src.find("launch_param_tags");
     if (lt != src.end()) {

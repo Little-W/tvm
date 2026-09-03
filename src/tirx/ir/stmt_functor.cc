@@ -24,6 +24,7 @@
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/module.h>
 #include <tvm/tirx/function.h>
+#include <tvm/tirx/layout.h>
 #include <tvm/tirx/stmt_functor.h>
 
 #include <functional>
@@ -58,19 +59,43 @@ void StmtVisitor::VisitStmt_(const WhileNode* op) {
   this->VisitStmt(op->body);
 }
 
-void StmtVisitor::VisitBufferDef(const Buffer& buffer, bool alloc_data) {
+void StmtVisitor::VisitStmt_(const ReturnNode* op) { this->VisitExpr(op->value); }
+
+void StmtVisitor::VisitStmt_(const BreakNode* op) {}
+
+void StmtVisitor::VisitStmt_(const ContinueNode* op) {}
+
+void StmtVisitor::VisitBufferDef(const BufferVar& buffer, bool alloc_data) {
   for (const auto& e : buffer->shape) this->VisitExpr(e);
   for (const auto& e : buffer->strides) this->VisitExpr(e);
   this->VisitExpr(buffer->elem_offset);
+  for (const auto& e : buffer->allocated_addr) this->VisitExpr(e);
+  if (buffer->layout.has_value()) {
+    const auto* layout = buffer->layout.value().as<TileLayoutNode>();
+    if (layout == nullptr) return;
+    for (const Iter& iter : layout->shard) {
+      this->VisitExpr(iter->extent);
+      this->VisitExpr(iter->stride);
+    }
+    for (const Iter& iter : layout->replica) {
+      this->VisitExpr(iter->extent);
+      this->VisitExpr(iter->stride);
+    }
+  }
 }
 
 // Default VisitBufferUse is empty: buffer fields (shape, strides, elem_offset)
 // are visited at the definition site (VisitBufferDef) and should not be
 // re-visited at each use site, as the use site may be in a different scope
 // where the buffer's shape variables are not defined.
-void StmtVisitor::VisitBufferUse(const Buffer& buffer) {}
+void StmtVisitor::VisitBufferUse(const BufferVar& buffer) {}
 
-void StmtExprVisitor::VisitExpr_(const BufferLoadNode* op) {
+void StmtExprVisitor::VisitExpr_(const TensorLoadNode* op) {
+  this->VisitBufferUse(op->source.as_or_throw<tvm::tirx::BufferVar>());
+  ExprVisitor::VisitExpr_(op);
+}
+
+void StmtExprVisitor::VisitExpr_(const BufferRegionNode* op) {
   this->VisitBufferUse(op->buffer);
   ExprVisitor::VisitExpr_(op);
 }
@@ -80,6 +105,7 @@ void StmtVisitor::VisitStmt_(const AllocBufferNode* op) {
 }
 
 void StmtVisitor::VisitStmt_(const DeclBufferNode* op) {
+  this->VisitExpr(op->data);
   this->VisitBufferDef(op->buffer, /*alloc_data=*/false);
 }
 
@@ -100,7 +126,7 @@ void StmtVisitor::VisitStmt_(const IfThenElseNode* op) {
 void StmtVisitor::VisitStmt_(const AssertStmtNode* op) {
   this->VisitExpr(op->condition);
   this->VisitExpr(op->error_kind);
-  VisitArray(op->message_parts, [this](const StringImm& e) { this->VisitExpr(e); });
+  VisitArray(op->message_parts, [this](const prim::StringImm& e) { this->VisitExpr(e); });
 }
 
 void StmtVisitor::VisitStmt_(const SeqStmtNode* op) {
@@ -122,7 +148,7 @@ void StmtVisitor::VisitStmt_(const SBlockNode* op) {
     this->VisitExpr(iter_var->dom->extent);
   });
   VisitArray(op->alloc_buffers,
-             [this](const Buffer& buf) { this->VisitBufferDef(buf, /*alloc_data=*/true); });
+             [this](const BufferVar& buf) { this->VisitBufferDef(buf, /*alloc_data=*/true); });
   VisitArray(op->reads, fvisit_buffer_region);
   VisitArray(op->writes, fvisit_buffer_region);
   VisitArray(op->match_buffers,
@@ -130,7 +156,7 @@ void StmtVisitor::VisitStmt_(const SBlockNode* op) {
                this->VisitBufferDef(match_buffer_region->buffer, /*alloc_data=*/true);
                fvisit_buffer_region(match_buffer_region->source);
              });
-  if (op->init.defined()) {
+  if (op->init.has_value()) {
     this->VisitStmt(op->init.value());
   }
   this->VisitStmt(op->body);
@@ -140,6 +166,47 @@ void StmtVisitor::VisitStmt_(const SBlockRealizeNode* op) {
   VisitArray(op->iter_values, [this](const PrimExpr& e) { this->VisitExpr(e); });
   this->VisitExpr(op->predicate);
   this->VisitStmt(op->block);
+}
+
+void StmtVisitor::VisitStmt_(const ScopeIdDefStmtNode* op) {
+  // Flat stmt -- no body. Visit extents (skip deferred defs whose extents
+  // are NullOpt) and any preferred_extents.
+  if (op->def->extents.has_value()) {
+    for (const auto& e : op->def->extents.value()) {
+      this->VisitExpr(e);
+    }
+  }
+  if (op->def->preferred_extents.has_value()) {
+    for (const auto& e : op->def->preferred_extents.value()) {
+      this->VisitExpr(e);
+    }
+  }
+}
+
+void StmtVisitor::VisitStmt_(const tirx::TilePrimitiveCallNode* op) {
+  std::function<void(const ffi::Any&)> fvisit;
+  fvisit = [this, &fvisit](const ffi::Any& e) {
+    if (e == nullptr) return;
+    if (auto buffer_region = e.as<BufferRegion>()) {
+      this->VisitBufferUse(buffer_region.value()->buffer);
+      for (const auto& range : buffer_region.value()->region) {
+        this->VisitExpr(range->min);
+        this->VisitExpr(range->extent);
+      }
+    } else if (auto var = e.as<Var>(); var && var.value()->ty.as<BufferTypeNode>()) {
+      this->VisitBufferUse(BufferVar(var.value()));
+    } else if (auto expr = e.as<PrimExpr>()) {
+      this->VisitExpr(expr.value());
+    } else if (auto stmt = e.as<Stmt>()) {
+      this->VisitStmt(stmt.value());
+    } else if (auto array = e.as<ffi::Array<ffi::Any>>()) {
+      for (const ffi::Any& item : array.value()) fvisit(item);
+    }
+  };
+  VisitArray(op->args, fvisit);
+  for (const auto& [key, value] : op->config) {
+    fvisit(value);
+  }
 }
 
 class StmtMutator::Internal {
@@ -181,8 +248,8 @@ class StmtMutator::Internal {
 
   static ffi::Array<IterVar> Mutate(StmtMutator* self, const ffi::Array<IterVar>& arr) {
     auto fmutate = [self](const IterVar& iter_var) {
-      PrimExpr min = self->VisitExpr(iter_var->dom->min);
-      PrimExpr extent = self->VisitExpr(iter_var->dom->extent);
+      PrimExpr min = self->VisitPrimExpr(iter_var->dom->min);
+      PrimExpr extent = self->VisitPrimExpr(iter_var->dom->extent);
       if (min.same_as(iter_var->dom->min) && extent.same_as(iter_var->dom->extent)) {
         return iter_var;
       } else {
@@ -194,7 +261,7 @@ class StmtMutator::Internal {
   }
 
   static ffi::Array<PrimExpr> Mutate(StmtMutator* self, const ffi::Array<PrimExpr>& arr) {
-    auto fmutate = [self](const PrimExpr& e) { return self->VisitExpr(e); };
+    auto fmutate = [self](const PrimExpr& e) { return self->VisitPrimExpr(e); };
     return MutateArray(self, arr, fmutate);
   }
 
@@ -205,8 +272,8 @@ class StmtMutator::Internal {
 
   static ffi::Array<Range> Mutate(StmtMutator* self, const ffi::Array<Range>& arr) {
     auto fmutate = [self](const Range& r) {
-      PrimExpr min = self->VisitExpr(r->min);
-      PrimExpr extent = self->VisitExpr(r->extent);
+      PrimExpr min = self->VisitPrimExpr(r->min);
+      PrimExpr extent = self->VisitPrimExpr(r->extent);
       if (min.same_as(r->min) && extent.same_as(r->extent)) {
         return r;
       } else {
@@ -218,7 +285,7 @@ class StmtMutator::Internal {
 
   static ffi::Array<BufferRegion> Mutate(StmtMutator* self, const ffi::Array<BufferRegion>& arr) {
     auto fmutate = [self](const BufferRegion& buffer_region) {
-      Buffer new_buf = self->VisitBufferUse(buffer_region->buffer);
+      BufferVar new_buf = self->VisitBufferUse(buffer_region->buffer);
       ffi::Array<Range> region = Mutate(self, buffer_region->region);
       if (new_buf.same_as(buffer_region->buffer) && region.same_as(buffer_region->region)) {
         return buffer_region;
@@ -232,8 +299,8 @@ class StmtMutator::Internal {
   static ffi::Array<MatchBufferRegion> Mutate(StmtMutator* self,
                                               const ffi::Array<MatchBufferRegion>& arr) {
     auto fmutate = [self](const MatchBufferRegion& match_buffer_region) {
-      Buffer new_buf = self->VisitBufferDef(match_buffer_region->buffer, /*alloc_data=*/true);
-      Buffer new_source_buf = self->VisitBufferUse(match_buffer_region->source->buffer);
+      BufferVar new_buf = self->VisitBufferDef(match_buffer_region->buffer, /*alloc_data=*/true);
+      BufferVar new_source_buf = self->VisitBufferUse(match_buffer_region->source->buffer);
       ffi::Array<Range> region = Mutate(self, match_buffer_region->source->region);
       if (new_buf.same_as(match_buffer_region->buffer) &&
           new_source_buf.same_as(match_buffer_region->source->buffer) &&
@@ -250,7 +317,7 @@ class StmtMutator::Internal {
 
 Stmt StmtMutator::VisitStmt_(const BindNode* op) {
   // Bind has no body -- only mutate the value expression.
-  PrimExpr value = this->VisitExpr(op->value);
+  Expr value = this->VisitExpr(op->value);
   if (value.same_as(op->value)) {
     return ffi::GetRef<Stmt>(op);
   } else {
@@ -261,7 +328,7 @@ Stmt StmtMutator::VisitStmt_(const BindNode* op) {
 }
 
 Stmt StmtMutator::VisitStmt_(const AttrStmtNode* op) {
-  PrimExpr value = this->VisitExpr(op->value);
+  PrimExpr value = this->VisitPrimExpr(op->value);
   Stmt body = this->VisitStmt(op->body);
   if (value.same_as(op->value) && body.same_as(op->body)) {
     return ffi::GetRef<Stmt>(op);
@@ -274,11 +341,11 @@ Stmt StmtMutator::VisitStmt_(const AttrStmtNode* op) {
 }
 
 Stmt StmtMutator::VisitStmt_(const ForNode* op) {
-  PrimExpr min = this->VisitExpr(op->min);
-  PrimExpr extent = this->VisitExpr(op->extent);
+  PrimExpr min = this->VisitPrimExpr(op->min);
+  PrimExpr extent = this->VisitPrimExpr(op->extent);
   ffi::Optional<PrimExpr> step{std::nullopt};
   if (op->step.has_value()) {
-    step = this->VisitExpr(*op->step);
+    step = this->VisitPrimExpr(*op->step);
   }
   Stmt body = this->VisitStmt(op->body);
   if (min.same_as(op->min) && extent.same_as(op->extent) && body.same_as(op->body) &&
@@ -295,7 +362,7 @@ Stmt StmtMutator::VisitStmt_(const ForNode* op) {
 }
 
 Stmt StmtMutator::VisitStmt_(const WhileNode* op) {
-  PrimExpr condition = this->VisitExpr(op->condition);
+  PrimExpr condition = this->VisitPrimExpr(op->condition);
   Stmt body = this->VisitStmt(op->body);
   if (condition.same_as(op->condition) && body.same_as(op->body)) {
     return ffi::GetRef<Stmt>(op);
@@ -307,7 +374,22 @@ Stmt StmtMutator::VisitStmt_(const WhileNode* op) {
   }
 }
 
-Buffer StmtMutator::VisitBufferDef(const Buffer& buffer, bool alloc_data) {
+Stmt StmtMutator::VisitStmt_(const ReturnNode* op) {
+  Expr value = this->VisitExpr(op->value);
+  if (value.same_as(op->value)) {
+    return ffi::GetRef<Stmt>(op);
+  } else {
+    auto n = CopyOnWrite(op);
+    n->value = std::move(value);
+    return Stmt(n);
+  }
+}
+
+Stmt StmtMutator::VisitStmt_(const BreakNode* op) { return ffi::GetRef<Stmt>(op); }
+
+Stmt StmtMutator::VisitStmt_(const ContinueNode* op) { return ffi::GetRef<Stmt>(op); }
+
+BufferVar StmtMutator::VisitBufferDef(const BufferVar& buffer, bool alloc_data) {
   if (auto it = buffer_remap_.find(buffer); it != buffer_remap_.end()) {
     return (*it).second;
   }
@@ -315,45 +397,94 @@ Buffer StmtMutator::VisitBufferDef(const Buffer& buffer, bool alloc_data) {
   // Visit expression fields (shape, strides, elem_offset) but NOT data.
   // data is a Var definition owned by this buffer, not an expression use.
   // Subclasses that need to remap data (e.g., IRSubstitute) can override.
-  auto shape = buffer->shape.Map([this](const PrimExpr& e) { return this->VisitExpr(e); });
-  auto strides = buffer->strides.Map([this](const PrimExpr& e) { return this->VisitExpr(e); });
-  PrimExpr elem_offset = this->VisitExpr(buffer->elem_offset);
+  auto shape = buffer->shape.Map([this](const PrimExpr& e) { return this->VisitPrimExpr(e); });
+  auto strides = buffer->strides.Map([this](const PrimExpr& e) { return this->VisitPrimExpr(e); });
+  PrimExpr elem_offset = this->VisitPrimExpr(buffer->elem_offset);
+  auto allocated_addr =
+      buffer->allocated_addr.Map([this](const PrimExpr& e) { return this->VisitPrimExpr(e); });
+
+  // Visit the layout's per-iter extent/stride PrimExprs too: they share dtype
+  // semantics with the shape, e.g. ``IndexDataTypeRewriter`` (int32 -> int64)
+  // must rewrite layout fields together with the shape, otherwise the layout
+  // diverges from the rewritten shape and structural-equal mismatches occur.
+  ffi::Optional<Layout> new_layout = buffer->layout;
+  bool layout_changed = false;
+  if (buffer->layout.has_value()) {
+    if (auto opt_tile = buffer->layout.value().as<TileLayoutNode>()) {
+      auto remap_iter = [this](const Iter& it) -> Iter {
+        PrimExpr new_extent = this->VisitPrimExpr(it->extent);
+        PrimExpr new_stride = this->VisitPrimExpr(it->stride);
+        if (new_extent.same_as(it->extent) && new_stride.same_as(it->stride)) {
+          return it;
+        }
+        return Iter(new_extent, new_stride, it->axis);
+      };
+      auto new_shard = opt_tile->shard.Map(remap_iter);
+      auto new_replica = opt_tile->replica.Map(remap_iter);
+      if (!new_shard.same_as(opt_tile->shard) || !new_replica.same_as(opt_tile->replica)) {
+        new_layout = TileLayout(new_shard, new_replica, opt_tile->offset);
+        layout_changed = true;
+      }
+    }
+  }
 
   if (shape.same_as(buffer->shape) && strides.same_as(buffer->strides) &&
-      elem_offset.same_as(buffer->elem_offset)) {
+      elem_offset.same_as(buffer->elem_offset) && allocated_addr.same_as(buffer->allocated_addr) &&
+      !layout_changed) {
     return buffer;
   }
-  Buffer new_buf = buffer;
-  auto* n = new_buf.CopyOnWrite();
-  n->shape = std::move(shape);
-  n->strides = std::move(strides);
-  n->elem_offset = std::move(elem_offset);
+  BufferType new_type(buffer->storage_scope, buffer->dtype, std::move(shape), std::move(strides),
+                      std::move(elem_offset), buffer->data_alignment, buffer->offset_factor,
+                      std::move(new_layout), std::move(allocated_addr), buffer->span);
+  BufferVar new_buf(buffer.name(), std::move(new_type), buffer.span());
   buffer_remap_.Set(buffer, new_buf);
   return new_buf;
 }
 
-Buffer StmtMutator::VisitBufferUse(const Buffer& buffer) {
+BufferVar StmtMutator::VisitBufferUse(const BufferVar& buffer) {
   if (auto it = buffer_remap_.find(buffer); it != buffer_remap_.end()) {
     return (*it).second;
   }
   return buffer;
 }
 
-PrimExpr StmtExprMutator::VisitExpr_(const BufferLoadNode* op) {
-  Buffer new_buf = this->VisitBufferUse(op->buffer);
-  PrimExpr expr = ExprMutator::VisitExpr_(op);
-  op = expr.as<BufferLoadNode>();
+Expr StmtExprMutator::VisitExpr_(const VarNode* op) {
+  Var var = ffi::GetRef<Var>(op);
+  if (var->ty.as<BufferTypeNode>()) {
+    return VisitBufferUse(BufferVar(var)).var();
+  }
+  return var;
+}
+
+Expr StmtExprMutator::VisitExpr_(const TensorLoadNode* op) {
+  BufferVar old_buf = op->source.as_or_throw<tvm::tirx::BufferVar>();
+  BufferVar new_buf = this->VisitBufferUse(old_buf);
+  PrimExpr expr = ExprMutator::VisitExpr_(op).as_or_throw<PrimExpr>();
+  op = expr.as<TensorLoadNode>();
   TVM_FFI_ICHECK(op != nullptr);
-  if (!new_buf.same_as(op->buffer)) {
-    auto n = ffi::make_object<BufferLoadNode>(*op);
-    n->buffer = std::move(new_buf);
-    return PrimExpr(n);
+  if (!new_buf.same_as(old_buf)) {
+    return BufferLoad(std::move(new_buf), op->indices, op->span);
   }
   return expr;
 }
 
+Expr StmtExprMutator::VisitExpr_(const BufferRegionNode* op) {
+  BufferVar new_buf = this->VisitBufferUse(op->buffer);
+  ffi::Array<Range> new_region = op->region.Map([this](const Range& range) {
+    PrimExpr min = this->VisitPrimExpr(range->min);
+    PrimExpr extent = this->VisitPrimExpr(range->extent);
+    return min.same_as(range->min) && extent.same_as(range->extent)
+               ? range
+               : Range::FromMinExtent(std::move(min), std::move(extent));
+  });
+  if (new_buf.same_as(op->buffer) && new_region.same_as(op->region)) {
+    return ffi::GetRef<BufferRegion>(op);
+  }
+  return BufferRegion(std::move(new_buf), std::move(new_region), op->span);
+}
+
 Stmt StmtMutator::VisitStmt_(const AllocBufferNode* op) {
-  Buffer new_buf = this->VisitBufferDef(op->buffer, /*alloc_data=*/true);
+  BufferVar new_buf = this->VisitBufferDef(op->buffer, /*alloc_data=*/true);
 
   if (new_buf.same_as(op->buffer)) {
     return ffi::GetRef<Stmt>(op);
@@ -365,19 +496,21 @@ Stmt StmtMutator::VisitStmt_(const AllocBufferNode* op) {
 }
 
 Stmt StmtMutator::VisitStmt_(const DeclBufferNode* op) {
-  Buffer new_buf = this->VisitBufferDef(op->buffer, /*alloc_data=*/false);
+  Expr data = this->VisitExpr(op->data);
+  BufferVar new_buf = this->VisitBufferDef(op->buffer, /*alloc_data=*/false);
 
-  if (new_buf.same_as(op->buffer)) {
+  if (new_buf.same_as(op->buffer) && data.same_as(op->data)) {
     return ffi::GetRef<Stmt>(op);
   } else {
     auto n = CopyOnWrite(op);
+    n->data = std::move(data);
     n->buffer = std::move(new_buf);
     return Stmt(n);
   }
 }
 
 Stmt StmtMutator::VisitStmt_(const IfThenElseNode* op) {
-  PrimExpr condition = this->VisitExpr(op->condition);
+  PrimExpr condition = this->VisitPrimExpr(op->condition);
   Stmt then_case = this->VisitStmt(op->then_case);
   ffi::Optional<Stmt> else_case = std::nullopt;
   if (op->else_case) {
@@ -396,8 +529,8 @@ Stmt StmtMutator::VisitStmt_(const IfThenElseNode* op) {
 }
 
 Stmt StmtMutator::VisitStmt_(const BufferStoreNode* op) {
-  Buffer new_buf = this->VisitBufferUse(op->buffer);
-  PrimExpr value = this->VisitExpr(op->value);
+  BufferVar new_buf = this->VisitBufferUse(op->buffer);
+  PrimExpr value = this->VisitPrimExpr(op->value);
   ffi::Array<PrimExpr> indices = Internal::Mutate(this, op->indices);
 
   if (new_buf.same_as(op->buffer) && value.same_as(op->value) && indices.same_as(op->indices)) {
@@ -466,11 +599,12 @@ Stmt StmtMutator::VisitSeqStmt_(const SeqStmtNode* op, bool flatten_before_visit
 }
 
 Stmt StmtMutator::VisitStmt_(const AssertStmtNode* op) {
-  PrimExpr condition = this->VisitExpr(op->condition);
-  PrimExpr error_kind = this->VisitExpr(op->error_kind);
-  ffi::Array<StringImm> message_parts = Internal::MutateArray(
-      this, op->message_parts,
-      [this](const StringImm& e) { return Downcast<StringImm>(this->VisitExpr(e)); });
+  PrimExpr condition = this->VisitPrimExpr(op->condition);
+  PrimExpr error_kind = this->VisitPrimExpr(op->error_kind);
+  ffi::Array<prim::StringImm> message_parts =
+      Internal::MutateArray(this, op->message_parts, [this](const prim::StringImm& e) {
+        return this->VisitPrimExpr(e).as_or_throw<prim::StringImm>();
+      });
 
   if (condition.same_as(op->condition) && error_kind.same_as(op->error_kind) &&
       message_parts.same_as(op->message_parts)) {
@@ -478,14 +612,14 @@ Stmt StmtMutator::VisitStmt_(const AssertStmtNode* op) {
   } else {
     auto n = CopyOnWrite(op);
     n->condition = std::move(condition);
-    n->error_kind = Downcast<StringImm>(std::move(error_kind));
+    n->error_kind = std::move(error_kind).as_or_throw<prim::StringImm>();
     n->message_parts = std::move(message_parts);
     return Stmt(n);
   }
 }
 
 Stmt StmtMutator::VisitStmt_(const EvaluateNode* op) {
-  PrimExpr value = this->VisitExpr(op->value);
+  Expr value = this->VisitExpr(op->value);
   if (value.same_as(op->value)) {
     return ffi::GetRef<Stmt>(op);
   } else {
@@ -497,14 +631,14 @@ Stmt StmtMutator::VisitStmt_(const EvaluateNode* op) {
 
 Stmt StmtMutator::VisitStmt_(const SBlockNode* op) {
   ffi::Array<IterVar> iter_vars = Internal::Mutate(this, op->iter_vars);
-  ffi::Array<Buffer> alloc_buffers = Internal::MutateArray(
+  ffi::Array<BufferVar> alloc_buffers = Internal::MutateArray(
       this, op->alloc_buffers,
-      [this](const Buffer& buf) { return this->VisitBufferDef(buf, /*alloc_data=*/true); });
+      [this](const BufferVar& buf) { return this->VisitBufferDef(buf, /*alloc_data=*/true); });
   ffi::Array<BufferRegion> reads = Internal::Mutate(this, op->reads);
   ffi::Array<BufferRegion> writes = Internal::Mutate(this, op->writes);
   ffi::Array<MatchBufferRegion> match_buffers = Internal::Mutate(this, op->match_buffers);
   ffi::Optional<Stmt> init = std::nullopt;
-  if (op->init.defined()) {
+  if (op->init.has_value()) {
     init = VisitStmt(op->init.value());
   }
   Stmt body = VisitStmt(op->body);
@@ -527,7 +661,7 @@ Stmt StmtMutator::VisitStmt_(const SBlockNode* op) {
 
 Stmt StmtMutator::VisitStmt_(const SBlockRealizeNode* op) {
   ffi::Array<PrimExpr> v = Internal::Mutate(this, op->iter_values);
-  PrimExpr pred = this->VisitExpr(op->predicate);
+  PrimExpr pred = this->VisitPrimExpr(op->predicate);
   Stmt block = this->VisitStmt(op->block);
   if (v.same_as(op->iter_values) && pred.same_as(op->predicate) && block.same_as(op->block)) {
     return ffi::GetRef<Stmt>(op);
@@ -535,7 +669,76 @@ Stmt StmtMutator::VisitStmt_(const SBlockRealizeNode* op) {
     auto n = CopyOnWrite(op);
     n->iter_values = std::move(v);
     n->predicate = std::move(pred);
-    n->block = Downcast<SBlock>(block);
+    n->block = block.as_or_throw<SBlock>();
+    return Stmt(n);
+  }
+}
+
+Stmt StmtMutator::VisitStmt_(const ScopeIdDefStmtNode* op) {
+  // Mutate extents and preferred_extents; deferred defs have nothing to
+  // mutate -- pass through.
+  bool changed = false;
+  ffi::Optional<ffi::Array<PrimExpr>> new_extents = op->def->extents;
+  if (op->def->extents.has_value()) {
+    ffi::Array<PrimExpr> new_arr;
+    for (const auto& e : op->def->extents.value()) {
+      PrimExpr ne = this->VisitPrimExpr(e);
+      if (!ne.same_as(e)) changed = true;
+      new_arr.push_back(ne);
+    }
+    new_extents = new_arr;
+  }
+  ffi::Optional<ffi::Array<PrimExpr>> new_pref = op->def->preferred_extents;
+  if (op->def->preferred_extents.has_value()) {
+    ffi::Array<PrimExpr> new_arr;
+    for (const auto& e : op->def->preferred_extents.value()) {
+      PrimExpr ne = this->VisitPrimExpr(e);
+      if (!ne.same_as(e)) changed = true;
+      new_arr.push_back(ne);
+    }
+    new_pref = new_arr;
+  }
+  if (!changed) return ffi::GetRef<Stmt>(op);
+  ScopeIdDef new_def(op->def->def_ids, new_extents, op->def->scope, new_pref);
+  auto n = CopyOnWrite(op);
+  n->def = std::move(new_def);
+  return Stmt(n);
+}
+
+Stmt StmtMutator::VisitStmt_(const tirx::TilePrimitiveCallNode* op) {
+  std::function<ffi::Any(const ffi::Any&)> fmutate;
+  fmutate = [&](const ffi::Any& e) -> ffi::Any {
+    if (e == nullptr) return e;
+    if (auto buffer_region = e.as<BufferRegion>()) {
+      return Internal::Mutate(this, {buffer_region.value()})[0];
+    } else if (auto var = e.as<Var>(); var && var.value()->ty.as<BufferTypeNode>()) {
+      return this->VisitBufferUse(BufferVar(var.value()));
+    } else if (auto expr = e.as<PrimExpr>()) {
+      return this->VisitPrimExpr(expr.value());
+    } else if (auto stmt = e.as<Stmt>()) {
+      return this->VisitStmt(stmt.value());
+    } else if (auto array = e.as<ffi::Array<ffi::Any>>()) {
+      return Internal::MutateArray(this, array.value(), fmutate);
+    }
+    return e;
+  };
+  ffi::Array<ffi::Any> args = Internal::MutateArray(this, op->args, fmutate);
+  // Also mutate PrimExpr values in the config map
+  ffi::Map<ffi::String, ffi::Any> config(op->config.begin(), op->config.end());
+  bool config_changed = false;
+  for (const auto& [key, value] : op->config) {
+    ffi::Any new_value = fmutate(value);
+    if (!new_value.same_as(value)) {
+      config.Set(key, new_value);
+      config_changed = true;
+    }
+  }
+  if (args.same_as(op->args) && !config_changed) {
+    return ffi::GetRef<Stmt>(op);
+  } else {
+    auto n = CopyOnWrite(op);
+    n->args = std::move(args);
+    if (config_changed) n->config = std::move(config);
     return Stmt(n);
   }
 }
@@ -545,7 +748,7 @@ class IRApplyVisit : public StmtExprVisitor {
  public:
   explicit IRApplyVisit(std::function<void(const ffi::ObjectRef&)> f) : f_(f) {}
 
-  void VisitExpr(const PrimExpr& node) final {
+  void VisitExpr(const Expr& node) final {
     if (visited_.count(node.get()) != 0) return;
     visited_.insert(node.get());
     ExprVisitor::VisitExpr(node);
@@ -559,8 +762,8 @@ class IRApplyVisit : public StmtExprVisitor {
     f_(node);
   }
 
-  void VisitBufferDef(const Buffer& buffer, bool alloc_data) override {}
-  void VisitBufferUse(const Buffer& buffer) override {}
+  void VisitBufferDef(const BufferVar& buffer, bool alloc_data) override {}
+  void VisitBufferUse(const BufferVar& buffer) override {}
 
  private:
   std::function<void(const ffi::ObjectRef&)> f_;
@@ -570,10 +773,10 @@ class IRApplyVisit : public StmtExprVisitor {
 void PostOrderVisit(const ffi::ObjectRef& node, std::function<void(const ffi::ObjectRef&)> fvisit) {
   if (node.as<StmtNode>()) {
     IRApplyVisit visitor(fvisit);
-    visitor(Downcast<Stmt>(node));
+    visitor(node.as_or_throw<Stmt>());
   } else {
     IRApplyVisit visitor(fvisit);
-    visitor(Downcast<PrimExpr>(node));
+    visitor(node.as_or_throw<Expr>());
   }
 }
 
@@ -586,16 +789,15 @@ class IRTransformer final : public StmtExprMutator {
   Stmt VisitStmt(const Stmt& stmt) final {
     return MutateInternal<Stmt>(stmt, [this](const Stmt& s) { return this->BaseVisitStmt(s); });
   }
-  PrimExpr VisitExpr(const PrimExpr& expr) final {
-    return MutateInternal<PrimExpr>(expr,
-                                    [this](const PrimExpr& e) { return this->BaseVisitExpr(e); });
+  Expr VisitExpr(const Expr& expr) final {
+    return MutateInternal<Expr>(expr, [this](const Expr& e) { return this->BaseVisitExpr(e); });
   }
 
  private:
   // NOTE: redirect to parent's call
   // This is used to get around limitation of gcc-4.8
   Stmt BaseVisitStmt(const Stmt& s) { return StmtMutator::VisitStmt(s); }
-  PrimExpr BaseVisitExpr(const PrimExpr& e) { return ExprMutator::VisitExpr(e); }
+  Expr BaseVisitExpr(const Expr& e) { return ExprMutator::VisitExpr(e); }
 
   template <typename T, typename F>
   T MutateInternal(const T& node, F fmutate) {
@@ -623,7 +825,7 @@ class IRTransformer final : public StmtExprMutator {
 Stmt IRTransform(Stmt ir_node, const ffi::Function& f_preorder, const ffi::Function& f_postorder,
                  ffi::Optional<ffi::Array<ffi::String>> only_enable) {
   std::unordered_set<uint32_t> only_type_index;
-  if (only_enable.defined()) {
+  if (only_enable.has_value()) {
     for (auto s : only_enable.value()) {
       only_type_index.insert(ffi::TypeKeyToIndex(s.c_str()));
     }
@@ -634,40 +836,49 @@ Stmt IRTransform(Stmt ir_node, const ffi::Function& f_preorder, const ffi::Funct
 
 class IRSubstitute : public StmtExprMutator {
  public:
-  explicit IRSubstitute(std::function<ffi::Optional<PrimExpr>(const Var&)> vmap) : vmap_(vmap) {}
+  explicit IRSubstitute(std::function<ffi::Optional<Expr>(const Var&)> vmap) : vmap_(vmap) {}
 
-  PrimExpr VisitExpr_(const VarNode* op) final {
+  Expr VisitExpr_(const VarNode* op) final {
     Var var = ffi::GetRef<Var>(op);
     auto ret = vmap_(var);
-    if (ret.defined()) {
+    if (ret.has_value()) {
       // Allow substitution of void variables with any expression. The TVM script parser
       // uses void variables for lambda parameters (since exact types are not known yet).
-      if (!var.dtype().is_void()) {
-        PrimExpr ret_ex = Downcast<PrimExpr>(ret.value());
-        TVM_FFI_ICHECK(ret_ex.dtype() == var.dtype())
-            << "substituting " << var << ":" << var.dtype() << " -> " << ret_ex << ":"
-            << ret_ex.dtype();
+      if (auto var_prim_type = var->ty.as<PrimType>();
+          !var_prim_type.has_value() || !var_prim_type.value().IsVoid()) {
+        TVM_FFI_ICHECK(ffi::StructuralEqual()(ret.value()->ty, var->ty))
+            << "substituting " << var << ":" << var->ty << " -> " << ret.value() << ":"
+            << ret.value()->ty;
       }
       return ret.value();
     }
-    return var;
+    return StmtExprMutator::VisitExpr_(op);
   }
 
-  // Override VisitBufferDef to also remap buffer->data (the backing allocation var).
-  // The base class only visits shape/strides/elem_offset.
-  Buffer VisitBufferDef(const Buffer& buffer, bool alloc_data) final {
-    Buffer new_buf = StmtExprMutator::VisitBufferDef(buffer, alloc_data);
-    // Additionally handle data var substitution (base does not visit data).
-    PrimExpr new_data_expr = VisitExpr(new_buf->data);
-    TVM_FFI_ICHECK(new_data_expr->IsInstance<VarNode>())
-        << "Buffer " << new_buf << " uses backing allocation " << new_buf->data
-        << ", which was substituted into the expression " << new_data_expr
-        << " and the backing allocation must be a tirx::Var";
-    Var data = Downcast<Var>(new_data_expr);
-    if (!data.same_as(new_buf->data)) {
-      auto* n = new_buf.CopyOnWrite();
-      n->data = std::move(data);
+  // Buffer variables share the ordinary Var identity model.  A caller-provided
+  // substitution may therefore replace the definition with another checked
+  // BufferVar; metadata-only rewrites are handled by the base implementation.
+  BufferVar VisitBufferDef(const BufferVar& buffer, bool alloc_data) final {
+    BufferVar new_buf = StmtExprMutator::VisitBufferDef(buffer, alloc_data);
+    if (auto mapped = vmap_(new_buf.var())) {
+      auto mapped_var = mapped.value().as<Var>();
+      TVM_FFI_ICHECK(mapped_var && mapped_var.value()->ty.as<BufferTypeNode>())
+          << "BufferVar " << new_buf << " was substituted into " << mapped.value()
+          << ", which is not a Var with BufferType";
+      new_buf = BufferVar(mapped_var.value());
       buffer_remap_.Set(buffer, new_buf);
+    }
+    return new_buf;
+  }
+
+  BufferVar VisitBufferUse(const BufferVar& buffer) final {
+    BufferVar new_buf = StmtExprMutator::VisitBufferUse(buffer);
+    if (auto mapped = vmap_(new_buf.var())) {
+      auto mapped_var = mapped.value().as<Var>();
+      TVM_FFI_ICHECK(mapped_var && mapped_var.value()->ty.as<BufferTypeNode>())
+          << "BufferVar " << new_buf << " was substituted into " << mapped.value()
+          << ", which is not a Var with BufferType";
+      new_buf = BufferVar(mapped_var.value());
     }
     return new_buf;
   }
@@ -686,15 +897,15 @@ class IRSubstitute : public StmtExprMutator {
 
  private:
   // Caller provided function that defines the variables to be remapped.
-  std::function<ffi::Optional<PrimExpr>(const Var&)> vmap_;
+  std::function<ffi::Optional<Expr>(const Var&)> vmap_;
 };
 
-Stmt Substitute(Stmt stmt, std::function<ffi::Optional<PrimExpr>(const Var&)> vmap) {
-  return IRSubstitute(vmap)(std::move(stmt));
+Stmt Substitute(Stmt stmt, std::function<ffi::Optional<Expr>(const Var&)> vmap) {
+  return IRSubstitute(std::move(vmap))(std::move(stmt));
 }
 
-PrimExpr Substitute(PrimExpr expr, std::function<ffi::Optional<PrimExpr>(const Var&)> vmap) {
-  return IRSubstitute(vmap)(std::move(expr));
+Expr Substitute(Expr expr, std::function<ffi::Optional<Expr>(const Var&)> vmap) {
+  return IRSubstitute(std::move(vmap))(std::move(expr));
 }
 
 void PreOrderVisit(const ffi::ObjectRef& stmt_or_expr,
@@ -704,8 +915,8 @@ void PreOrderVisit(const ffi::ObjectRef& stmt_or_expr,
     explicit PreOrderVisitor(const std::function<bool(const ffi::ObjectRef&)>& f) : f_(f) {}
 
    private:
-    void VisitExpr(const PrimExpr& expr) final {
-      const PrimExprNode* p_expr = expr.get();
+    void VisitExpr(const Expr& expr) final {
+      const ExprNode* p_expr = expr.get();
       if (visited_.count(p_expr) == 0) {
         visited_.insert(p_expr);
         if (f_(expr)) {
@@ -731,7 +942,7 @@ void PreOrderVisit(const ffi::ObjectRef& stmt_or_expr,
   PreOrderVisitor visitor(fvisit);
   if (auto stmt = stmt_or_expr.as<Stmt>()) {
     visitor(stmt.value());
-  } else if (auto expr = stmt_or_expr.as<PrimExpr>()) {
+  } else if (auto expr = stmt_or_expr.as<Expr>()) {
     visitor(expr.value());
   } else {
     TVM_FFI_THROW(InternalError) << "PreOrderVisit does not accept object with type: "
@@ -741,20 +952,19 @@ void PreOrderVisit(const ffi::ObjectRef& stmt_or_expr,
 
 class IRSubstituteWithDataTypeLegalization : public DataTypeLegalizer {
  public:
-  explicit IRSubstituteWithDataTypeLegalization(
-      std::function<ffi::Optional<PrimExpr>(const Var&)> vmap)
+  explicit IRSubstituteWithDataTypeLegalization(std::function<ffi::Optional<Expr>(const Var&)> vmap)
       : vmap_(vmap) {}
 
   using DataTypeLegalizer::VisitExpr_;
   using DataTypeLegalizer::VisitStmt_;
 
-  PrimExpr VisitExpr_(const VarNode* op) final {
+  Expr VisitExpr_(const VarNode* op) final {
     Var var = ffi::GetRef<Var>(op);
     auto ret = vmap_(var);
-    if (ret.defined()) {
+    if (ret.has_value()) {
       return ret.value();
     }
-    return var;
+    return StmtExprMutator::VisitExpr_(op);
   }
 
   Stmt VisitStmt_(const AttrStmtNode* op) final {
@@ -771,17 +981,26 @@ class IRSubstituteWithDataTypeLegalization : public DataTypeLegalizer {
 
  private:
   // Caller provided function that defines the variables to be remapped.
-  std::function<ffi::Optional<PrimExpr>(const Var&)> vmap_;
+  std::function<ffi::Optional<Expr>(const Var&)> vmap_;
 };
 
 Stmt SubstituteWithDataTypeLegalization(Stmt stmt,
                                         std::function<ffi::Optional<PrimExpr>(const Var&)> vmap) {
-  return IRSubstituteWithDataTypeLegalization(vmap)(std::move(stmt));
+  auto general_vmap = [vmap = std::move(vmap)](const Var& var) -> ffi::Optional<Expr> {
+    if (auto replacement = vmap(var)) return Expr(replacement.value());
+    return std::nullopt;
+  };
+  return IRSubstituteWithDataTypeLegalization(std::move(general_vmap))(std::move(stmt));
 }
 
 PrimExpr SubstituteWithDataTypeLegalization(
     PrimExpr expr, std::function<ffi::Optional<PrimExpr>(const Var&)> vmap) {
-  return IRSubstituteWithDataTypeLegalization(vmap)(std::move(expr));
+  auto general_vmap = [vmap = std::move(vmap)](const Var& var) -> ffi::Optional<Expr> {
+    if (auto replacement = vmap(var)) return Expr(replacement.value());
+    return std::nullopt;
+  };
+  return IRSubstituteWithDataTypeLegalization(std::move(general_vmap))(std::move(expr))
+      .as_or_throw<PrimExpr>();
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -796,14 +1015,13 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            [](ffi::ObjectRef node, ffi::Function f) {
              tirx::PreOrderVisit(node, [f](const ffi::ObjectRef& n) { return f(n).cast<bool>(); });
            })
-      .def("tirx.Substitute",
-           [](ffi::ObjectRef node, ffi::Map<Var, PrimExpr> vmap) -> ffi::ObjectRef {
-             if (node->IsInstance<StmtNode>()) {
-               return Substitute(Downcast<Stmt>(node), vmap);
-             } else {
-               return Substitute(Downcast<PrimExpr>(node), vmap);
-             }
-           });
+      .def("tirx.Substitute", [](ffi::ObjectRef node, ffi::Map<Var, Expr> vmap) -> ffi::ObjectRef {
+        if (node->IsInstance<StmtNode>()) {
+          return Substitute(node.as_or_throw<Stmt>(), vmap);
+        } else {
+          return Substitute(node.as_or_throw<Expr>(), vmap);
+        }
+      });
 }
 
 }  // namespace tirx

@@ -25,13 +25,14 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 
 namespace {
 
 struct RollingBufferInfo {
-  Buffer old_buffer;
-  Buffer new_buffer;
+  BufferVar old_buffer;
+  BufferVar new_buffer;
   int rolling_axis;
   PrimExpr rolling_extent;
   std::vector<int> axis_overlaps;
@@ -108,7 +109,7 @@ class RollingBufferMatchError : public ScheduleError {
   }
   ffi::String DetailRenderTemplate() const final {
     std::ostringstream os;
-    os << "The target buffer " << buffer_region_->buffer->name << " with region "
+    os << "The target buffer " << buffer_region_->buffer.name() << " with region "
        << buffer_region_->region
        << " should have at least one dimension range that matches a rolling pattern "
           "such as hh.outer * stride + hh.inner. ";
@@ -126,7 +127,7 @@ class RollingBufferMatchError : public ScheduleError {
 
 class RollingBufferInsertionError : public ScheduleError {
  public:
-  RollingBufferInsertionError(IRModule mod, Buffer buffer, SBlock block)
+  RollingBufferInsertionError(IRModule mod, BufferVar buffer, SBlock block)
       : mod_(mod), buffer_(std::move(buffer)), block_(block) {}
   ffi::String FastErrorString() const final {
     return "ScheduleError: rolling_buffer injection is invalid, the lca of the access "
@@ -136,7 +137,7 @@ class RollingBufferInsertionError : public ScheduleError {
   ffi::String DetailRenderTemplate() const final {
     std::ostringstream os;
     os << "rolling_buffer injection is invalid. The block {0} should be tiled so that "
-       << "the lca of the access location of the target buffer " << buffer_->name
+       << "the lca of the access location of the target buffer " << buffer_.name()
        << " is a for loop. ";
     return os.str();
   }
@@ -145,7 +146,7 @@ class RollingBufferInsertionError : public ScheduleError {
 
  private:
   IRModule mod_;
-  Buffer buffer_;
+  BufferVar buffer_;
   SBlock block_;
 };
 
@@ -164,7 +165,7 @@ class RollingBufferInfoCollector {
 
  private:
   bool MatchRollingBuffer(const StmtSRef& block_sref, const BufferRegion& buffer_region) {
-    const Buffer& buffer = buffer_region->buffer;
+    const BufferVar& buffer = buffer_region->buffer;
     const Region& region = buffer_region->region;
 
     std::vector<ffi::Optional<Var>> bound_iter_vars;
@@ -200,8 +201,8 @@ class RollingBufferInfoCollector {
         return false;
       }
       auto bound_overlap = 0;
-      if (iter_var.defined()) {
-        auto extent = Downcast<IntImm>(bound->extent)->value;
+      if (iter_var.has_value()) {
+        auto extent = bound->extent.as_or_throw<IntImm>()->value;
         bound_overlap = extent - stride;
         // Since Pass CompactBufferAllocation will be responsible for compacting the buffer
         // allocation region, there is no need to roll over the axis where the overlap is not
@@ -224,7 +225,7 @@ class RollingBufferInfoCollector {
 
       auto it{std::find_if(
           bound_iter_vars.begin(), bound_iter_vars.end(),
-          [&](ffi::Optional<Var> var) { return var && (var.get() == loop_var.get()); })};
+          [&](ffi::Optional<Var> var) { return var && (var.value().get() == loop_var.get()); })};
       if (it != bound_iter_vars.end()) {
         auto i = std::distance(bound_iter_vars.begin(), it);
         roll_iter_var = loop_var;
@@ -233,13 +234,14 @@ class RollingBufferInfoCollector {
       }
     }
 
-    if (!roll_iter_var.defined()) {
+    if (!roll_iter_var.has_value()) {
       return false;
     }
     ffi::Array<PrimExpr> new_shape = buffer->shape;
     new_shape.Set(roll_axis, region[roll_axis]->extent);
-    Buffer new_buffer = buffer;
-    new_buffer.CopyOnWrite()->shape = new_shape;
+    auto new_buffer_type = CopyBufferType(buffer);
+    new_buffer_type->shape = new_shape;
+    BufferVar new_buffer = RebuildBufferVar(buffer, std::move(new_buffer_type));
 
     info_.old_buffer = buffer;
     info_.new_buffer = new_buffer;
@@ -277,7 +279,7 @@ class RollingBufferRewriter : public StmtExprMutator {
     (*old_access_regions).MutateByApply(fmutate);
   }
 
-  void RewriteBufferAccess(Buffer* buffer, ffi::Array<PrimExpr>* indices) const {
+  void RewriteBufferAccess(BufferVar* buffer, ffi::Array<PrimExpr>* indices) const {
     ffi::Array<PrimExpr> new_indices;
     new_indices.reserve(indices->size());
     // First modify the access indices to use modulo arithmetic
@@ -296,11 +298,11 @@ class RollingBufferRewriter : public StmtExprMutator {
 
   Stmt VisitStmt_(const SBlockNode* block) final {
     SBlock old_stmt = ffi::GetRef<SBlock>(block);
-    SBlock stmt = Downcast<SBlock>(StmtExprMutator::VisitStmt_(block));
+    SBlock stmt = StmtExprMutator::VisitStmt_(block).as_or_throw<SBlock>();
     SBlockNode* n = stmt.CopyOnWrite();
     if (block == scope_sref_->stmt) {
-      ffi::Array<Buffer> new_alloc_buffers;
-      for (const Buffer& buffer : stmt->alloc_buffers) {
+      ffi::Array<BufferVar> new_alloc_buffers;
+      for (const BufferVar& buffer : stmt->alloc_buffers) {
         if (buffer != info_->old_buffer) {
           new_alloc_buffers.push_back(buffer);
         } else {
@@ -326,7 +328,8 @@ class RollingBufferRewriter : public StmtExprMutator {
           new_iter_vars.push_back(old_iter_var);
         }
       }
-      ffi::Map<Var, Buffer> buffer_data_to_buffer = {{info_->new_buffer->data, info_->new_buffer}};
+      ffi::Map<Var, BufferVar> buffer_data_to_buffer = {
+          {info_->new_buffer.var(), info_->new_buffer}};
       auto infered_access_regions = GetSBlockReadWriteRegion(stmt, buffer_data_to_buffer);
 
       n->iter_vars = std::move(new_iter_vars);
@@ -338,7 +341,7 @@ class RollingBufferRewriter : public StmtExprMutator {
   }
 
   Stmt VisitStmt_(const SBlockRealizeNode* realize) final {
-    SBlockRealize stmt = Downcast<SBlockRealize>(StmtExprMutator::VisitStmt_(realize));
+    SBlockRealize stmt = StmtExprMutator::VisitStmt_(realize).as_or_throw<SBlockRealize>();
     // Append block predicate to avoid recomputing elements.
     if (rewrite_block_predicate_) {
       rewrite_block_predicate_ = false;
@@ -351,9 +354,9 @@ class RollingBufferRewriter : public StmtExprMutator {
               std::make_pair(var, arith::IntSet::Interval(0, 0))};
           auto iter_value = realize->iter_values[i];
           arith::Analyzer analyzer;
-          auto term_2 = analyzer.int_set(iter_value, dmap).min();
-          condition = analyzer.Simplify(
-              And(condition, Or(LT(var, 1), GE(term_2, info_->axis_overlaps[i]))));
+          auto term_2 = analyzer->int_set(iter_value, dmap).min();
+          condition = analyzer->Simplify(And(condition, Or(LT(var.as_or_throw<PrimExpr>(), 1),
+                                                           GE(term_2, info_->axis_overlaps[i]))));
         }
       }
       SBlockRealizeNode* n = stmt.CopyOnWrite();
@@ -363,7 +366,7 @@ class RollingBufferRewriter : public StmtExprMutator {
   }
 
   Stmt VisitStmt_(const BufferStoreNode* op) final {
-    BufferStore stmt = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
+    BufferStore stmt = StmtExprMutator::VisitStmt_(op).as_or_throw<BufferStore>();
     if (stmt->buffer.same_as(info_->old_buffer)) {
       BufferStoreNode* n = stmt.CopyOnWrite();
       RewriteBufferAccess(&n->buffer, &n->indices);
@@ -373,11 +376,13 @@ class RollingBufferRewriter : public StmtExprMutator {
     return stmt;
   }
 
-  PrimExpr VisitExpr_(const BufferLoadNode* op) final {
-    BufferLoad stmt = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
-    if (stmt->buffer.same_as(info_->old_buffer)) {
-      BufferLoadNode* n = stmt.CopyOnWrite();
-      RewriteBufferAccess(&n->buffer, &n->indices);
+  Expr VisitExpr_(const TensorLoadNode* op) final {
+    TensorLoad stmt = StmtExprMutator::VisitExpr_(op).as_or_throw<TensorLoad>();
+    if (stmt->source.as_or_throw<tvm::tirx::BufferVar>().same_as(info_->old_buffer)) {
+      BufferVar buffer = stmt->source.as_or_throw<tvm::tirx::BufferVar>();
+      ffi::Array<PrimExpr> indices = stmt->indices;
+      RewriteBufferAccess(&buffer, &indices);
+      return BufferLoad(buffer, indices, stmt->span);
     }
     return stmt;
   }
@@ -458,12 +463,12 @@ struct RollingBufferTraits : public UnpackedInstTraits<RollingBufferTraits> {
   static constexpr size_t kNumAttrs = 1;
   static constexpr size_t kNumDecisions = 0;
 
-  static void UnpackedApplyToSchedule(Schedule sch, SBlockRV block, Integer write_buffer_index) {
-    return sch->RollingBuffer(block, write_buffer_index.IntValue());
+  static void UnpackedApplyToSchedule(Schedule sch, SBlockRV block, IntImm write_buffer_index) {
+    return sch->RollingBuffer(block, write_buffer_index->value);
   }
 
   static ffi::String UnpackedAsPython(ffi::Array<ffi::String> outputs, ffi::String block,
-                                      Integer write_buffer_index) {
+                                      IntImm write_buffer_index) {
     PythonAPICall py("rolling_buffer");
     py.Input("block", block);
     py.Input("write_buffer_index", write_buffer_index);

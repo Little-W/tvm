@@ -33,6 +33,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   StmtDocNode::RegisterReflection();
   StmtBlockDocNode::RegisterReflection();
   LiteralDocNode::RegisterReflection();
+  ExprStringDocNode::RegisterReflection();
   IdDocNode::RegisterReflection();
   AttrAccessDocNode::RegisterReflection();
   IndexDocNode::RegisterReflection();
@@ -46,6 +47,8 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   AssignDocNode::RegisterReflection();
   IfDocNode::RegisterReflection();
   WhileDocNode::RegisterReflection();
+  BreakDocNode::RegisterReflection();
+  ContinueDocNode::RegisterReflection();
   ForDocNode::RegisterReflection();
   ScopeDocNode::RegisterReflection();
   ExprStmtDocNode::RegisterReflection();
@@ -86,7 +89,16 @@ StmtBlockDoc::StmtBlockDoc(ffi::Array<StmtDoc> stmts) {
 LiteralDoc::LiteralDoc(ffi::Any value, const ffi::Optional<AccessPath>& object_path) {
   ffi::ObjectPtr<LiteralDocNode> n = ffi::make_object<LiteralDocNode>();
   n->value = value;
-  if (object_path.defined()) {
+  if (object_path.has_value()) {
+    n->source_paths.push_back(object_path.value());
+  }
+  this->data_ = std::move(n);
+}
+
+ExprStringDoc::ExprStringDoc(ExprDoc value, const ffi::Optional<AccessPath>& object_path) {
+  ffi::ObjectPtr<ExprStringDocNode> n = ffi::make_object<ExprStringDocNode>();
+  n->value = value;
+  if (object_path.has_value()) {
     n->source_paths.push_back(object_path.value());
   }
   this->data_ = std::move(n);
@@ -165,7 +177,7 @@ SliceDoc::SliceDoc(ffi::Optional<ExprDoc> start, ffi::Optional<ExprDoc> stop,
 }
 
 AssignDoc::AssignDoc(ExprDoc lhs, ffi::Optional<ExprDoc> rhs, ffi::Optional<ExprDoc> annotation) {
-  TVM_FFI_CHECK(rhs.defined() || annotation.defined(), ValueError)
+  TVM_FFI_CHECK(rhs.has_value() || annotation.has_value(), ValueError)
       << "At least one of rhs and annotation needs to be non-null for AssignDoc.";
   TVM_FFI_CHECK(lhs->IsInstance<IdDocNode>() || annotation == nullptr, ValueError)
       << "annotation can only be nonnull if lhs is an identifier.";
@@ -192,6 +204,16 @@ WhileDoc::WhileDoc(ExprDoc predicate, ffi::Array<StmtDoc> body) {
   ffi::ObjectPtr<WhileDocNode> n = ffi::make_object<WhileDocNode>();
   n->predicate = predicate;
   n->body = body;
+  this->data_ = std::move(n);
+}
+
+BreakDoc::BreakDoc() {
+  ffi::ObjectPtr<BreakDocNode> n = ffi::make_object<BreakDocNode>();
+  this->data_ = std::move(n);
+}
+
+ContinueDoc::ContinueDoc() {
+  ffi::ObjectPtr<ContinueDocNode> n = ffi::make_object<ContinueDocNode>();
   this->data_ = std::move(n);
 }
 
@@ -239,13 +261,15 @@ ReturnDoc::ReturnDoc(ExprDoc value) {
 }
 
 FunctionDoc::FunctionDoc(IdDoc name, ffi::Array<AssignDoc> args, ffi::Array<ExprDoc> decorators,
-                         ffi::Optional<ExprDoc> return_type, ffi::Array<StmtDoc> body) {
+                         ffi::Optional<ExprDoc> return_type, ffi::Array<StmtDoc> body,
+                         ffi::Array<Doc> type_params) {
   ffi::ObjectPtr<FunctionDocNode> n = ffi::make_object<FunctionDocNode>();
   n->name = name;
   n->args = args;
   n->decorators = decorators;
   n->return_type = return_type;
   n->body = body;
+  n->type_params = type_params;
   this->data_ = std::move(n);
 }
 
@@ -266,6 +290,17 @@ CommentDoc::CommentDoc(ffi::String comment) {
 DocStringDoc::DocStringDoc(ffi::String docs) {
   ffi::ObjectPtr<DocStringDocNode> n = ffi::make_object<DocStringDocNode>();
   n->comment = docs;
+  this->data_ = std::move(n);
+}
+
+OpCallDoc::OpCallDoc(ExprDoc callee, ffi::Array<Doc> args, ffi::Optional<DictDoc> workspace,
+                     ffi::Optional<DictDoc> config, ffi::Optional<ExprDoc> dispatch) {
+  ffi::ObjectPtr<OpCallDocNode> n = ffi::make_object<OpCallDocNode>();
+  n->callee = callee;
+  n->args = args;
+  n->workspace = workspace;
+  n->config = config;
+  n->dispatch = dispatch;
   this->data_ = std::move(n);
 }
 
@@ -405,6 +440,16 @@ TVM_FFI_STATIC_INIT_BLOCK() {
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
+  refl::GlobalDef().def("script.printer.BreakDoc", []() { return BreakDoc(); });
+}
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  namespace refl = tvm::ffi::reflection;
+  refl::GlobalDef().def("script.printer.ContinueDoc", []() { return ContinueDoc(); });
+}
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  namespace refl = tvm::ffi::reflection;
   refl::GlobalDef().def(
       "script.printer.ForDoc",
       [](ExprDoc lhs, ExprDoc rhs, ffi::Array<StmtDoc> body) { return ForDoc(lhs, rhs, body); });
@@ -440,8 +485,10 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
   refl::GlobalDef().def("script.printer.FunctionDoc",
                         [](IdDoc name, ffi::Array<AssignDoc> args, ffi::Array<ExprDoc> decorators,
-                           ffi::Optional<ExprDoc> return_type, ffi::Array<StmtDoc> body) {
-                          return FunctionDoc(name, args, decorators, return_type, body);
+                           ffi::Optional<ExprDoc> return_type, ffi::Array<StmtDoc> body,
+                           ffi::Array<Doc> type_params = {}) {
+                          return FunctionDoc(name, args, decorators, return_type, body,
+                                             type_params);
                         });
 }
 
@@ -463,6 +510,15 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
   refl::GlobalDef().def("script.printer.DocStringDoc",
                         [](ffi::String docs) { return DocStringDoc(docs); });
+}
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  namespace refl = tvm::ffi::reflection;
+  refl::GlobalDef().def("script.printer.OpCallDoc",
+                        [](ExprDoc callee, ffi::Array<Doc> args, DictDoc workspace, DictDoc config,
+                           ffi::Optional<ExprDoc> dispatch) {
+                          return OpCallDoc(callee, args, workspace, config, dispatch);
+                        });
 }
 
 }  // namespace printer

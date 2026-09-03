@@ -23,6 +23,7 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 
 /*! \brief Find all the blocks that are not bound */
@@ -35,7 +36,7 @@ class UnboundBlockFinder : private StmtVisitor {
       BaseFunc base_func = kv.second;
       if (const auto* prim_func = base_func.as<PrimFuncNode>()) {
         finder.global_var_name_ = g_var->name_hint;
-        finder(Downcast<SBlockRealize>(prim_func->body)->block->body);
+        finder(prim_func->body.as_or_throw<SBlockRealize>()->block->body);
       }
     }
     return std::move(finder.blocks_);
@@ -83,6 +84,7 @@ class UnboundBlockFinder : private StmtVisitor {
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 namespace meta_schedule {
 
 /*! \brief Add thread binding to unbound blocks */
@@ -90,12 +92,12 @@ class RewriteUnboundBlockNode : public PostprocNode {
  public:
   // Inherited from PostprocNode
   void InitializeWithTuneContext(const TuneContext& context) final {
-    TVM_FFI_CHECK(context->target.defined(), ValueError) << "target is not defined";
-    ffi::Optional<Integer> max_threads_per_block =
-        context->target.value()->GetAttr<Integer>("max_threads_per_block");
-    TVM_FFI_CHECK(max_threads_per_block.defined(), ValueError)
+    TVM_FFI_CHECK(context->target.has_value(), ValueError) << "target is not defined";
+    ffi::Optional<int64_t> max_threads_per_block =
+        context->target.value()->GetAttr<int64_t>("max_threads_per_block");
+    TVM_FFI_CHECK(max_threads_per_block.has_value(), ValueError)
         << "missing attribute `max_threads_per_block` in the target";
-    this->max_threads_per_block_ = max_threads_per_block.value().IntValue();
+    this->max_threads_per_block_ = max_threads_per_block.value();
   }
 
   // Inherited from PostprocNode
@@ -127,7 +129,7 @@ bool RewriteUnboundBlockNode::Apply(const s_tir::Schedule& sch) {
   using s_tir::Schedule;
   TVM_FFI_ICHECK_NE(this->max_threads_per_block_, -1);
   auto get_factor = [t = this->max_threads_per_block_](int max_extent) -> ExprRV {
-    return Integer(std::min(t, max_extent));
+    return IntImm::Int32(std::min(t, max_extent));
   };
   std::vector<std::pair<tirx::StmtSRef, ffi::String>> unbound_blocks =
       s_tir::UnboundBlockFinder::Find(sch->state());

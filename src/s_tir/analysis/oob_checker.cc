@@ -29,10 +29,11 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 namespace transform {
 struct OOBLocation {
-  Buffer buf;
+  BufferVar buf;
   size_t dimension;
   ffi::ObjectRef index;
   arith::IntSet index_bounds;
@@ -47,7 +48,7 @@ class OOBError : public s_tir::ScheduleError {
   ffi::String DetailRenderTemplate() const final {
     std::stringstream s;
     for (const auto& oob : locations_) {
-      s << "Out of bounds memory access on buffer " << oob.buf->name << " dimension "
+      s << "Out of bounds memory access on buffer " << oob.buf.name() << " dimension "
         << oob.dimension << ".";
       s << " index " << oob.index << " with bounds [" << oob.index_bounds.min() << ", "
         << oob.index_bounds.max() << "] is outside the range [0, " << oob.shape_bounds.min()
@@ -76,21 +77,22 @@ class OOBCheckerVisitor final : public arith::IRVisitorWithAnalyzer {
  public:
   void VisitStmt_(const BufferStoreNode* node) final {
     for (size_t i = 0; i < node->buffer->shape.size(); i++) {
-      CheckBounds(node, i);
+      CheckBounds(node, node->buffer, i);
     }
     IRVisitorWithAnalyzer::VisitStmt_(node);
   }
-  void VisitExpr_(const BufferLoadNode* node) final {
-    for (size_t i = 0; i < node->buffer->shape.size(); i++) {
-      CheckBounds(node, i);
+  void VisitExpr_(const TensorLoadNode* node) final {
+    BufferVar buffer = node->source.as_or_throw<tvm::tirx::BufferVar>();
+    for (size_t i = 0; i < buffer->shape.size(); i++) {
+      CheckBounds(node, buffer, i);
     }
     IRVisitorWithAnalyzer::VisitExpr_(node);
   }
 
   template <class T>
-  void CheckBounds(const T* node, size_t i) {
-    auto ind_bounds = analyzer_.int_set(node->indices[i]);
-    auto shape_bounds = analyzer_.int_set(node->buffer->shape[i]);
+  void CheckBounds(const T* node, const BufferVar& buffer, size_t i) {
+    auto ind_bounds = analyzer_->int_set(node->indices[i]);
+    auto shape_bounds = analyzer_->int_set(buffer->shape[i]);
     // We would expect that
     // `analyzer_.CanProve(node->indices[i] < 0 || node->indices[i] >= node->buffer->shape[i])`
     // would be the way to check if any out of bounds access occurs here, but `CanProve` checks if
@@ -102,9 +104,9 @@ class OOBCheckerVisitor final : public arith::IRVisitorWithAnalyzer {
     // has the problem that some valid access patterns maybe be valid but not provably valid. We
     // prefer that this analysis is conservative and only shows errors that are provable. This leads
     // us to the following check: are the bounds of the index outside the bounds of the shape.
-    if (analyzer_.CanProve(ind_bounds.max() >= shape_bounds.min()) ||
-        analyzer_.CanProve(ind_bounds.min() < 0)) {
-      errors.push_back({node->buffer, i, node->indices[i], ind_bounds, shape_bounds});
+    if (analyzer_->CanProve(ind_bounds.max() >= shape_bounds.min()) ||
+        analyzer_->CanProve(ind_bounds.min() < 0)) {
+      errors.push_back({buffer, i, node->indices[i], ind_bounds, shape_bounds});
     }
   }
 

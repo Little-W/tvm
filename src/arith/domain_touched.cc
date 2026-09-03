@@ -23,9 +23,9 @@
  */
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/prim/expr.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/te/tensor.h>
-#include <tvm/tirx/expr.h>
 #include <tvm/tirx/stmt_functor.h>
 
 #include <tuple>
@@ -64,11 +64,11 @@ class BufferTouchedDomain final : public IRVisitorWithAnalyzer {
  public:
   BufferTouchedDomain(const Stmt& stmt) { operator()(stmt); }
 
-  std::unordered_map<const BufferNode*, BufferDomainAccess>& GetAccessedBufferRegions() {
+  std::unordered_map<const VarNode*, BufferDomainAccess>& GetAccessedBufferRegions() {
     return buffer_access_map_;
   }
 
-  Region FindUnion(const Buffer& buffer, bool consider_loads, bool consider_stores) {
+  Region FindUnion(const BufferVar& buffer, bool consider_loads, bool consider_stores) {
     Region ret;
     auto kv = buffer_access_map_.find(buffer.get());
     if (kv == buffer_access_map_.end()) {
@@ -100,11 +100,12 @@ class BufferTouchedDomain final : public IRVisitorWithAnalyzer {
   using Parent::VisitExpr_;
   using Parent::VisitStmt_;
 
-  void VisitExpr_(const BufferLoadNode* op) final {
+  void VisitExpr_(const TensorLoadNode* op) final {
+    BufferVar buffer = op->source.as_or_throw<tvm::tirx::BufferVar>();
     // Record load-exclusive buffer access
-    Touch(&std::get<LoadAccess>(buffer_access_map_[op->buffer.get()]).set, op->indices);
+    Touch(&std::get<LoadAccess>(buffer_access_map_[buffer.get()]).set, op->indices);
     // Record load-store inclusive buffer access
-    Touch(&std::get<CombinedAccess>(buffer_access_map_[op->buffer.get()]).set, op->indices);
+    Touch(&std::get<CombinedAccess>(buffer_access_map_[buffer.get()]).set, op->indices);
     Parent::VisitExpr_(op);
   }
 
@@ -122,28 +123,30 @@ class BufferTouchedDomain final : public IRVisitorWithAnalyzer {
       bounds->resize(args.size());
     }
     for (size_t i = 0; i < args.size(); ++i) {
-      if (args[i].as<RampNode>()) {
+      if (args[i].as<prim::RampNode>()) {
         (*bounds)[i].emplace_back(IntSet::Vector(args[i]));
       } else {
-        (*bounds)[i].emplace_back(analyzer_.int_set(args[i]));
+        (*bounds)[i].emplace_back(analyzer_->int_set(args[i]));
       }
     }
   }
 
-  std::unordered_map<const BufferNode*, BufferDomainAccess> buffer_access_map_;
+  std::unordered_map<const VarNode*, BufferDomainAccess> buffer_access_map_;
 };
 
-Region DomainTouched(const Stmt& stmt, const Buffer& buffer, bool consider_loads,
+Region DomainTouched(const Stmt& stmt, const BufferVar& buffer, bool consider_loads,
                      bool consider_stores) {
   return BufferTouchedDomain(stmt).FindUnion(buffer, consider_loads, consider_stores);
 }
 
-ffi::Map<Buffer, ffi::Array<ffi::ObjectRef>> DomainTouchedAccessMap(const PrimFunc& func) {
+ffi::Map<BufferVar, ffi::Array<ffi::ObjectRef>> DomainTouchedAccessMap(const PrimFunc& func) {
   auto buffer_access_map = BufferTouchedDomain(func->body).GetAccessedBufferRegions();
-  ffi::Map<Buffer, ffi::Array<ffi::ObjectRef>> ret;
-  auto& buffer_map = func->buffer_map;
+  ffi::Map<BufferVar, ffi::Array<ffi::ObjectRef>> ret;
   for (auto& var : func->params) {
-    auto& buffer = buffer_map[var];
+    if (!var->ty.as<BufferTypeNode>()) {
+      continue;
+    }
+    BufferVar buffer(var);
     auto& access = buffer_access_map[buffer.get()];
     ffi::Array<ffi::Array<IntSet>> loads, stores, combined;
     for (std::vector<IntSet>& touch : std::get<LoadAccess>(access).set) {

@@ -24,7 +24,7 @@
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
-#include <tvm/tirx/expr.h>
+#include <tvm/ir/prim/expr.h>
 #include <tvm/tirx/expr_functor.h>
 
 #include <unordered_map>
@@ -43,7 +43,7 @@ class VariablePathFinder : public ExprVisitor {
  public:
   explicit VariablePathFinder(PrimExpr target) : target_(target) {}
 
-  void VisitExpr(const PrimExpr& node) final {
+  void VisitExpr(const Expr& node) final {
     if (visited_.count(node.get()) != 0) return;
     visited_.insert(node.get());
 
@@ -72,7 +72,7 @@ std::vector<const ffi::Object*> GetPath(PrimExpr target, PrimExpr expr) {
 enum CompareOp { kGreater, kLess, kEqual };
 
 // a visitor to deduce the bound of a variable from a expression
-class BoundDeducer : public ExprFunctor<void(const PrimExpr&)> {
+class BoundDeducer : public ExprFunctor<void(const Expr&)> {
  public:
   friend class BoundDeduceInputChecker;
   friend class Converter;
@@ -83,7 +83,7 @@ class BoundDeducer : public ExprFunctor<void(const PrimExpr&)> {
 
   void Deduce();
 
-  void VisitExpr(const PrimExpr& e) final {
+  void VisitExpr(const Expr& e) final {
     if (!success_) return;
     if (iter_ < path_.size() && e.get() == path_[iter_++]) {
       ExprFunctor::VisitExpr(e);
@@ -96,7 +96,8 @@ class BoundDeducer : public ExprFunctor<void(const PrimExpr&)> {
   void VisitExprDefault_(const ffi::Object* op) final { success_ = false; }
 
   SignType GetSignType(const PrimExpr& e) {
-    if (e.dtype().is_uint()) {
+    PrimType e_ty = e.ty();
+    if (e_ty.MatchesCode(DLDataTypeCode::kDLUInt)) {
       return kPositive;
     }
     return expr_map_[e].GetSignType();
@@ -104,13 +105,13 @@ class BoundDeducer : public ExprFunctor<void(const PrimExpr&)> {
 
   void VisitExpr_(const VarNode* op) final {}
 
-  void VisitExpr_(const AddNode* op) final {
+  void VisitExpr_(const prim::AddNode* op) final {
     bool left = op->a.get() == path_[iter_];
     result_ -= left ? op->b : op->a;
     this->VisitExpr(left ? op->a : op->b);
   }
 
-  void VisitExpr_(const SubNode* op) final {
+  void VisitExpr_(const prim::SubNode* op) final {
     bool left = op->a.get() == path_[iter_];
     if (left) {
       result_ += op->b;
@@ -122,7 +123,7 @@ class BoundDeducer : public ExprFunctor<void(const PrimExpr&)> {
     this->VisitExpr(left ? op->a : op->b);
   }
 
-  void VisitExpr_(const MulNode* op) final {
+  void VisitExpr_(const prim::MulNode* op) final {
     bool left = op->a.get() == path_[iter_];
     PrimExpr operand = left ? op->b : op->a;
     PrimExpr target_var = left ? op->a : op->b;
@@ -137,7 +138,7 @@ class BoundDeducer : public ExprFunctor<void(const PrimExpr&)> {
     }
 
     // always use relax bound
-    bool divided = analyzer_.CanProve(floormod(result_, operand) == 0);
+    bool divided = analyzer_->CanProve(floormod(result_, operand) == 0);
 
     result_ = floordiv(result_, operand);  // rounding down here
 
@@ -164,14 +165,14 @@ class BoundDeducer : public ExprFunctor<void(const PrimExpr&)> {
     this->VisitExpr(left ? op->a : op->b);
   }
 
-  void VisitExpr_(const FloorDivNode* op) final {
+  void VisitExpr_(const prim::FloorDivNode* op) final {
     if (op->b.get() == path_[iter_]) {
       // Skip cases where the var is divisor.
       success_ = false;
       return;
     }
     PrimExpr divisor = op->b;
-    if (analyzer_.CanProveEqual(divisor, 0)) {
+    if (analyzer_->CanProveEqual(divisor, 0)) {
       // Skip zero divisor
       success_ = false;
       return;
@@ -238,7 +239,7 @@ class BoundDeduceInputChecker : public ExprVisitor {
     return target_count == 1;
   }
 
-  void VisitExpr(const PrimExpr& e) final {
+  void VisitExpr(const Expr& e) final {
     if (e.same_as(deducer_->target_)) ++target_count;
     ExprVisitor::VisitExpr(e);
   }
@@ -269,7 +270,7 @@ CompareOp BoundDeducer::ReverseOp(CompareOp comp_op) {
 
 void BoundDeducer::Transform() {
   // We will ensure to set expr_ such that it contains target_
-  if (const LTNode* op = expr_.as<LTNode>()) {
+  if (const prim::LTNode* op = expr_.as<prim::LTNode>()) {
     if (GetPath(target_, op->a).empty()) {
       // a < b -> b >= a + 1
       comp_op = kGreater;
@@ -281,7 +282,7 @@ void BoundDeducer::Transform() {
       expr_ = op->a;
       result_ = op->b - 1;
     }
-  } else if (const LENode* op = expr_.as<LENode>()) {
+  } else if (const prim::LENode* op = expr_.as<prim::LENode>()) {
     if (GetPath(target_, op->a).empty()) {
       // a <= b -> b >= a
       comp_op = kGreater;
@@ -292,7 +293,7 @@ void BoundDeducer::Transform() {
       expr_ = op->a;
       result_ = op->b;
     }
-  } else if (const GTNode* op = expr_.as<GTNode>()) {
+  } else if (const prim::GTNode* op = expr_.as<prim::GTNode>()) {
     if (GetPath(target_, op->a).empty()) {
       // a > b -> b <= a - 1
       comp_op = kLess;
@@ -304,7 +305,7 @@ void BoundDeducer::Transform() {
       expr_ = op->a;
       result_ = op->b + 1;
     }
-  } else if (const GENode* op = expr_.as<GENode>()) {
+  } else if (const prim::GENode* op = expr_.as<prim::GENode>()) {
     if (GetPath(target_, op->a).empty()) {
       // a >= b -> b <= a
       comp_op = kLess;
@@ -315,7 +316,7 @@ void BoundDeducer::Transform() {
       expr_ = op->a;
       result_ = op->b;
     }
-  } else if (const EQNode* op = expr_.as<EQNode>()) {
+  } else if (const prim::EQNode* op = expr_.as<prim::EQNode>()) {
     comp_op = kEqual;
     if (GetPath(target_, op->a).empty()) {
       // if the b == a -> a == b
@@ -347,7 +348,7 @@ void BoundDeducer::Deduce() {
   this->VisitExpr(expr_);
 
   if (success_) {
-    result_ = analyzer_.Simplify(result_);
+    result_ = analyzer_->Simplify(result_);
   }
 }
 
@@ -362,7 +363,7 @@ void BoundDeducer::Relax() {
   // can not be resolved when either `i` or `j`  or both are variables with
   // some Range OR `i` and `j` both should be a single point in IntSet
   if (comp_op == kEqual &&
-      (!analyzer_.CanProve(b.min() == b.max()) || !analyzer_.CanProve(a.min() == a.max()))) {
+      (!analyzer_->CanProve(b.min() == b.max()) || !analyzer_->CanProve(a.min() == a.max()))) {
     success_ = false;
     return;
   }

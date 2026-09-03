@@ -31,6 +31,7 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 namespace meta_schedule {
 
 using s_tir::GetSBlockVarTypes;
@@ -227,7 +228,7 @@ ffi::Array<Schedule> MultiLevelTilingTensorCoreNode::Apply(const Schedule& sch,
         s_tir::GetAutoTensorizeMappingInfo(
             sch->state(), sch->GetSRef(block_rv),
             tirx::TensorIntrin::Get(intrin_groups[i].compute_intrin).value()->desc);
-    if (mapping_info.defined()) {
+    if (mapping_info.has_value()) {
       intrin_group_to_mapping_info.emplace(i, mapping_info.value());
     }
   }
@@ -264,28 +265,28 @@ ffi::Array<Schedule> MultiLevelTilingTensorCoreNode::Apply(const Schedule& sch,
 
 std::vector<State> MultiLevelTilingTensorCoreNode::ApplySubRules(std::vector<State> states) {
   states = SubRule(std::move(states), [&](State state) {
-    return TransformForTensorization(Downcast<TensorCoreState>(state));
+    return TransformForTensorization(state.as_or_throw<TensorCoreState>());
   });
   states = SubRule(std::move(states), [&](State state) {
-    TensorCoreState tc_state = Downcast<TensorCoreState>(state);
+    TensorCoreState tc_state = state.as_or_throw<TensorCoreState>();
     return tc_state->is_mma ? MMATileLoopNest(tc_state) : TileLoopNest(state, 2);
   });
   states = SubRule(std::move(states), [&](State state) {
-    return TransformIntermediateOutputLayout(Downcast<TensorCoreState>(state));
+    return TransformIntermediateOutputLayout(state.as_or_throw<TensorCoreState>());
   });
   states = SubRule(std::move(states), [&](State state) { return AddWriteReuse(state); });
   states = SubRule(std::move(states), [&](State state) {
-    return AddWriteReuseTensorCore(Downcast<TensorCoreState>(state));
+    return AddWriteReuseTensorCore(state.as_or_throw<TensorCoreState>());
   });
   states = SubRule(std::move(states), [&](State state) {
-    TensorCoreState tc_state = Downcast<TensorCoreState>(state);
+    TensorCoreState tc_state = state.as_or_throw<TensorCoreState>();
     return tc_state->is_mma ? MMAAddReadReuse(tc_state) : AddReadReuse(state);
   });
   states = SubRule(std::move(states), [&](State state) {
-    return AddReadReuseTensorCore(Downcast<TensorCoreState>(state));
+    return AddReadReuseTensorCore(state.as_or_throw<TensorCoreState>());
   });
   states = SubRule(std::move(states), [&](State state) {
-    return AddSoftwarePipeline(Downcast<TensorCoreState>(state));
+    return AddSoftwarePipeline(state.as_or_throw<TensorCoreState>());
   });
   return states;
 }
@@ -294,7 +295,7 @@ void MultiLevelTilingTensorCoreNode::TileAndAnnotateTensorize(
     Schedule* sch, const SBlockRV& block_rv, const ffi::String& intrin_name,
     const ffi::String& permuted_layout_annotate_value) const {
   ffi::Optional<LoopRV> loop = s_tir::TileWithTensorIntrin(*sch, block_rv, intrin_name).value();
-  TVM_FFI_ICHECK(loop.defined());
+  TVM_FFI_ICHECK(loop.has_value());
   SBlockRV blockized_outer = (*sch)->Blockize(loop.value());
   (*sch)->Annotate(blockized_outer, s_tir::attr::meta_schedule_auto_tensorize, intrin_name);
   if (!permuted_layout_annotate_value.empty()) {
@@ -425,9 +426,9 @@ std::vector<State> MultiLevelTilingTensorCoreNode::MMATileLoopNest(TensorCoreSta
       low_inclusive = this->thread_warp_size_;
     }
     sch->Annotate(block_rv, s_tir::attr::meta_schedule_thread_extent_low_inclusive,
-                  Integer(low_inclusive));
+                  IntImm::Int32(low_inclusive));
     sch->Annotate(block_rv, s_tir::attr::meta_schedule_thread_extent_high_inclusive,
-                  Integer(high_inclusive));
+                  IntImm::Int32(high_inclusive));
   }
   return {state};
 }
@@ -445,12 +446,12 @@ std::vector<State> MultiLevelTilingTensorCoreNode::TransformIntermediateOutputLa
 
   // Get the shape of the wmma accumulator
   auto [frag_shape_m, frag_shape_n] = [&]() {
-    tirx::SBlock intrin_block =
-        Downcast<tirx::SBlockRealize>(
-            tirx::TensorIntrin::Get(state->intrin_group.init_intrin).value()->desc->body)
-            ->block;
-    tirx::For loop_m = Downcast<tirx::For>(intrin_block->body);
-    tirx::For loop_n = Downcast<tirx::For>(loop_m->body);
+    tirx::SBlock intrin_block = tirx::TensorIntrin::Get(state->intrin_group.init_intrin)
+                                    .value()
+                                    ->desc->body.as_or_throw<tirx::SBlockRealize>()
+                                    ->block;
+    tirx::For loop_m = intrin_block->body.as_or_throw<tirx::For>();
+    tirx::For loop_n = loop_m->body.as_or_throw<tirx::For>();
     return std::make_tuple(loop_m->extent, loop_n->extent);
   }();
 
@@ -503,14 +504,14 @@ std::vector<State> MultiLevelTilingTensorCoreNode::TransformIntermediateOutputLa
                                  ffi::Array<PrimExpr> result;
                                  result.reserve(indices.size() + 4);
                                  for (int i = 0; i < num_higher_dims; ++i) {
-                                   result.push_back(indices[i]);
+                                   result.push_back(indices[i].as_or_throw<PrimExpr>());
                                  }
                                  const auto& m = indices[num_higher_dims];
                                  const auto& n = indices[num_higher_dims + 1];
-                                 auto accum_m = floormod(m, frag_shape_m);
-                                 auto accum_n = floormod(n, frag_shape_n);
-                                 auto outer_m = floordiv(m, frag_shape_m);
-                                 auto outer_n = floordiv(n, frag_shape_n);
+                                 auto accum_m = floormod(m.as_or_throw<PrimExpr>(), frag_shape_m);
+                                 auto accum_n = floormod(n.as_or_throw<PrimExpr>(), frag_shape_n);
+                                 auto outer_m = floordiv(m.as_or_throw<PrimExpr>(), frag_shape_m);
+                                 auto outer_n = floordiv(n.as_or_throw<PrimExpr>(), frag_shape_n);
 
                                  result.push_back(floordiv(outer_m, warp_num_frag_m));
                                  result.push_back(floordiv(outer_n, warp_num_frag_n));
@@ -623,13 +624,15 @@ std::vector<State> MultiLevelTilingTensorCoreNode::AddReadReuseTensorCore(
     // Inline the reindex / padding block
     sch->ComputeInline(sch->GetProducers(cache_read)[0]);
     const tirx::SBlockNode* cache_read_block = sch->GetSRef(cache_read)->StmtAs<tirx::SBlockNode>();
-    tirx::Buffer cache_read_buffer =
+    tirx::BufferVar cache_read_buffer =
         s_tir::GetNthAccessBuffer(sch->state(), ffi::GetRef<tirx::SBlock>(cache_read_block), 0,
                                   s_tir::BufferIndexType::kWrite);
-    const DataType& dtype = cache_read_buffer->dtype;
-    if (dtype.is_float16()) {
+    const DLDataType dtype = cache_read_buffer->dtype->dtype;
+    // Storage alignment is chosen from element storage width; this schedule rule uses scalar
+    // cache-read buffers, so the old element-type-only test is preserved.
+    if ((((dtype).code == kDLFloat) && ((dtype).bits == 16))) {
       sch->StorageAlign(cache_read, 0, -2, 32, 8);
-    } else if (dtype.is_int() && dtype.bits() == 8) {
+    } else if (((dtype).code == kDLInt) && dtype.bits == 8) {
       sch->StorageAlign(cache_read, 0, -2, 32, 16);
     } else {
       TVM_PY_LOG(WARNING, logger) << "StorageAlign is not applied for data type " << dtype
@@ -668,15 +671,15 @@ std::vector<State> MultiLevelTilingTensorCoreNode::AddSoftwarePipeline(
     const s_tir::SBlockRV cache_read = state->read_reuse.at(i);
     if (state->is_mma) {
       // Add vector bytes for memhammer
-      sch->Annotate(cache_read, s_tir::attr::vector_bytes, Integer(16));
+      sch->Annotate(cache_read, s_tir::attr::vector_bytes, IntImm::Int32(16));
       if (!state->use_async) {
-        sch->Annotate(cache_read, s_tir::attr::local_stage, Integer(1));
-        sch->Annotate(cache_read, s_tir::attr::double_buffer_scope, Integer(0));
+        sch->Annotate(cache_read, s_tir::attr::local_stage, IntImm::Int32(1));
+        sch->Annotate(cache_read, s_tir::attr::double_buffer_scope, IntImm::Int32(0));
       }
     } else {
       // Add local stage and double buffering
-      sch->Annotate(cache_read, s_tir::attr::manifest_shared_memory_local_stage, Integer(1));
-      sch->Annotate(cache_read, s_tir::attr::double_buffer_scope, Integer(0));
+      sch->Annotate(cache_read, s_tir::attr::manifest_shared_memory_local_stage, IntImm::Int32(1));
+      sch->Annotate(cache_read, s_tir::attr::double_buffer_scope, IntImm::Int32(0));
     }
   }
 
@@ -708,16 +711,16 @@ std::vector<State> MultiLevelTilingTensorCoreNode::AddSoftwarePipeline(
   //   compute matmul with fragment K1 - 1
   //
   sch->Annotate(state->tiles[r_indices_[1]].back(), s_tir::attr::software_pipeline_stage,
-                ffi::Array<Integer>{0, 0, 1});
+                ffi::Array<int64_t>{0, 0, 1});
   sch->Annotate(state->tiles[r_indices_[1]].back(), s_tir::attr::software_pipeline_order,
-                ffi::Array<Integer>{0, 1, 2});
+                ffi::Array<int64_t>{0, 1, 2});
   if (state->is_mma && state->use_async) {
     sch->Annotate(state->tiles[r_indices_[0]].back(), s_tir::attr::software_pipeline_async_stages,
-                  ffi::Array<Integer>{0});
+                  ffi::Array<int64_t>{0});
     sch->Annotate(state->tiles[r_indices_[0]].back(), s_tir::attr::software_pipeline_stage,
-                  ffi::Array<Integer>{0, 0, 1, 2, 2});
+                  ffi::Array<int64_t>{0, 0, 1, 2, 2});
     sch->Annotate(state->tiles[r_indices_[0]].back(), s_tir::attr::software_pipeline_order,
-                  ffi::Array<Integer>{0, 1, 3, 2, 4});
+                  ffi::Array<int64_t>{0, 1, 3, 2, 4});
   } else {
     // Outer software pipeline: Interleave the outer loop with the (pipelined) inner loop.
     // The prefetching stage of the inner pipeline is executed by one iteration in the outer loop.
@@ -760,9 +763,9 @@ std::vector<State> MultiLevelTilingTensorCoreNode::AddSoftwarePipeline(
     //   compute matmul with fragment K1 - 1 of tile K0 - 1
     //
     sch->Annotate(state->tiles[r_indices_[0]].back(), s_tir::attr::software_pipeline_stage,
-                  ffi::Array<Integer>{0, 0, 0, 0, 0, 1, 1});
+                  ffi::Array<int64_t>{0, 0, 0, 0, 0, 1, 1});
     sch->Annotate(state->tiles[r_indices_[0]].back(), s_tir::attr::software_pipeline_order,
-                  ffi::Array<Integer>{0, 3, 1, 4, 5, 2, 6});
+                  ffi::Array<int64_t>{0, 3, 1, 4, 5, 2, 6});
   }
 
   return {state};
@@ -796,9 +799,11 @@ ffi::Optional<LoopRV> MultiLevelTilingTensorCoreNode::TransformWithTensorIntrin(
   const tirx::IndexMap& index_map = mapping_info->mappings[0];
 
   // Find the correspondence between block iters and the iters in the index map.
-  std::unordered_map<tirx::Var, tirx::Var> lhs_to_index_map_src;
-  std::unordered_map<tirx::Var, PrimExpr> rhs_to_index_map_tgt;
-  std::unordered_set<tirx::Var> unmapped_index_map_src;
+  std::unordered_map<tirx::PrimVar, tirx::PrimVar, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+      lhs_to_index_map_src;
+  std::unordered_map<tirx::PrimVar, PrimExpr, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+      rhs_to_index_map_tgt;
+  std::unordered_set<tirx::PrimVar, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> unmapped_index_map_src;
   TVM_FFI_ICHECK_EQ(mapping_info->lhs_iters.size(), index_map->initial_indices.size());
   for (int i = 0; i < static_cast<int>(mapping_info->lhs_iters.size()); ++i) {
     lhs_to_index_map_src[mapping_info->lhs_iters[i]->var] = index_map->initial_indices[i];
@@ -812,44 +817,44 @@ ffi::Optional<LoopRV> MultiLevelTilingTensorCoreNode::TransformWithTensorIntrin(
                static_cast<int>(mapping_info->rhs_iters.size());
   TVM_FFI_ICHECK_GE(offset, 0);
   for (int i = 0; i < offset; ++i) {
-    const tirx::VarNode* var_ptr = index_map->final_indices[i].as<tirx::VarNode>();
-    TVM_FFI_ICHECK(var_ptr != nullptr);
-    unmapped_index_map_src.insert(ffi::GetRef<tirx::Var>(var_ptr));
+    auto var = index_map->final_indices[i].as<tirx::PrimVar>();
+    TVM_FFI_ICHECK(var.has_value());
+    unmapped_index_map_src.insert(var.value());
   }
   for (int i = offset; i < static_cast<int>(index_map->final_indices.size()); ++i) {
     rhs_to_index_map_tgt[mapping_info->rhs_iters[i - offset]->var] = index_map->final_indices[i];
   }
 
-  auto f_get_sub_index_map = [&](const tirx::Buffer& lhs_buffer, const ffi::Array<Range>& lhs_region) {
-    std::vector<tirx::Var> sub_index_map_src;
+  auto f_get_sub_index_map = [&](const tirx::BufferVar& lhs_buffer,
+                                 const ffi::Array<Range>& lhs_region) {
+    std::vector<tirx::PrimVar> sub_index_map_src;
     std::vector<PrimExpr> sub_index_map_tgt;
-    const tirx::Buffer& rhs_buffer = mapping_info->lhs_buffer_map[lhs_buffer];
+    const tirx::BufferVar& rhs_buffer = mapping_info->lhs_buffer_map[lhs_buffer];
     for (const Range& range : lhs_region) {
       TVM_FFI_ICHECK(tirx::is_one(range->extent));
-      const tirx::VarNode* var_ptr = range->min.as<tirx::VarNode>();
-      TVM_FFI_ICHECK(var_ptr != nullptr);
-      const tirx::Var& lhs_representer = lhs_to_index_map_src[ffi::GetRef<tirx::Var>(var_ptr)];
+      auto var = range->min.as<tirx::PrimVar>();
+      TVM_FFI_ICHECK(var.has_value());
+      const tirx::PrimVar& lhs_representer = lhs_to_index_map_src[var.value()];
       sub_index_map_src.push_back(lhs_representer);
       if (unmapped_index_map_src.count(lhs_representer)) {
         sub_index_map_tgt.push_back(lhs_representer);
       }
     }
     for (size_t i = 0; i < mapping_info->rhs_buffer_indices[rhs_buffer].size(); ++i) {
-      const tirx::VarNode* var =
-          mapping_info->rhs_buffer_indices[rhs_buffer][i].as<tirx::VarNode>();
-      TVM_FFI_ICHECK(var != nullptr);
-      sub_index_map_tgt.push_back(rhs_to_index_map_tgt[ffi::GetRef<tirx::Var>(var)]);
+      auto var = mapping_info->rhs_buffer_indices[rhs_buffer][i].as<tirx::PrimVar>();
+      TVM_FFI_ICHECK(var.has_value());
+      sub_index_map_tgt.push_back(rhs_to_index_map_tgt[var.value()]);
     }
     return tirx::IndexMap(sub_index_map_src, sub_index_map_tgt);
   };
 
-  std::unordered_set<tirx::Buffer, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> visited_buffers;
+  std::unordered_set<tirx::BufferVar, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> visited_buffers;
 
-  ffi::Map<tirx::Buffer, tirx::IndexMap> buffer_sub_index_map;  // cache of the sub index map
-                                                                // associated with each buffer
+  ffi::Map<tirx::BufferVar, tirx::IndexMap> buffer_sub_index_map;  // cache of the sub index map
+                                                                   // associated with each buffer
 
   auto f_transform_buffer_layout = [&](s_tir::BufferIndexType index_type, int buffer_index) {
-    const tirx::Buffer& lhs_buffer = s_tir::GetNthAccessBuffer(
+    const tirx::BufferVar& lhs_buffer = s_tir::GetNthAccessBuffer(
         state->sch->state(), block_before_reindex, buffer_index, index_type);
     if (visited_buffers.count(lhs_buffer)) {
       return;
@@ -875,7 +880,7 @@ ffi::Optional<LoopRV> MultiLevelTilingTensorCoreNode::TransformWithTensorIntrin(
   // Transform the layout of current block and reindex blocks
   auto f_transform_reindex_block_layout = [&](const SBlockRV& block_rv,
                                               s_tir::BufferIndexType buffer_type) {
-    tirx::Buffer buffer =
+    tirx::BufferVar buffer =
         s_tir::GetNthAccessBuffer(state->sch->state(), state->sch->Get(block_rv), 0, buffer_type);
     const auto& sub_index_map = buffer_sub_index_map.at(buffer);
     state->sch->TransformBlockLayout(block_rv, sub_index_map);
@@ -894,7 +899,7 @@ inline std::vector<State> MultiLevelTilingTensorCoreNode::TransformForTensorizat
   // Do reindex and layout transformations.
   ffi::Optional<LoopRV> transformed_loop_rv =
       TransformWithTensorIntrin(state.operator->(), state->intrin_group.compute_intrin);
-  if (!transformed_loop_rv.defined()) {
+  if (!transformed_loop_rv.has_value()) {
     // The workload can't be tensorized.
     return {};
   }
@@ -907,17 +912,17 @@ inline std::vector<State> MultiLevelTilingTensorCoreNode::TransformForTensorizat
                        state->intrin_group.compute_intrin);
   state->sch->Annotate(state->block_rv, s_tir::attr::meta_schedule_auto_tensorize_init,
                        state->intrin_group.init_intrin);
-  state->sch->Annotate(state->block_rv, s_tir::attr::warp_execution, Integer(1));
+  state->sch->Annotate(state->block_rv, s_tir::attr::warp_execution, IntImm::Int32(1));
   return {std::move(state)};
 }
 
 ScheduleRule ScheduleRule::MultiLevelTilingTensorCore(
     ffi::Array<ffi::Map<ffi::String, ffi::String>> intrin_groups, ffi::String structure,
-    ffi::Optional<ffi::Array<ffi::String>> tile_binds, ffi::Optional<Integer> max_innermost_factor,
-    ffi::Optional<ffi::Array<Integer>> vector_load_lens,
+    ffi::Optional<ffi::Array<ffi::String>> tile_binds, ffi::Optional<int64_t> max_innermost_factor,
+    ffi::Optional<ffi::Array<int64_t>> vector_load_lens,
     ffi::Optional<ffi::Map<ffi::String, ffi::Any>> reuse_read,
     ffi::Optional<ffi::Map<ffi::String, ffi::Any>> reuse_write, bool use_software_pipeline) {
-  if (tile_binds.defined()) {
+  if (tile_binds.has_value()) {
     for (const ffi::String& tile_bind : tile_binds.value()) {
       TVM_FFI_ICHECK_NE(tile_bind, "threadIdx.x")
           << "Cannot bind to threadIdx.x when using tensor core.";

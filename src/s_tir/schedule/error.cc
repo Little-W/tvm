@@ -16,10 +16,13 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+#include <tvm/script/printer/printer.h>
+
 #include "./utils.h"
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 
 ffi::String ScheduleError::RenderReport(const ffi::String& primitive) const {
@@ -47,7 +50,7 @@ ffi::String ScheduleError::RenderReport(const ffi::String& primitive) const {
   }
   os << "ScheduleError: An error occurred in the schedule primitive '" << primitive
      << "'.\n\nThe IR with diagnostic is:\n"
-     << TVMScriptPrinter::Script(mod, cfg) << std::endl;
+     << tvm::Script(mod, cfg) << std::endl;
 
   // print error message
   os << "Error message: " << msg;

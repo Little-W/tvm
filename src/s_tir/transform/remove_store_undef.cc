@@ -23,6 +23,7 @@
  */
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/prim/builtin.h>
 #include <tvm/s_tir/transform.h>
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/builtin.h>
@@ -32,6 +33,7 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 
 struct UndefInfo {
@@ -57,7 +59,8 @@ class StoreUndefLocator : public StmtExprVisitor {
     StmtExprVisitor::VisitExpr(op->value);
     std::swap(has_undef_, stash_undef);
     if (stash_undef) {
-      TVM_FFI_ICHECK(SideEffect(op->value) <= CallEffectKind::kReadState)
+      auto value = op->value.as<PrimExpr>();
+      TVM_FFI_ICHECK(value && SideEffect(value.value()) <= CallEffectKind::kReadState)
           << "Error: T.undef() used in BufferStore expressions "
           << "must not have other side effects";
       undef_stores_.insert(op);
@@ -76,7 +79,7 @@ class StoreUndefLocator : public StmtExprVisitor {
     TVM_FFI_ICHECK(!idx_undef) << "Error: T.undef() may not be used in buffer indices";
   }
 
-  void VisitExpr_(const BufferLoadNode* op) final {
+  void VisitExpr_(const TensorLoadNode* op) final {
     // Check indices for undef.  Undef in buffer indices is always an error.
     bool idx_undef = false;
     std::swap(has_undef_, idx_undef);
@@ -93,7 +96,8 @@ class StoreUndefLocator : public StmtExprVisitor {
     StmtExprVisitor::VisitExpr(op->value);
     std::swap(has_undef_, stash_undef);
     if (stash_undef) {
-      TVM_FFI_ICHECK(SideEffect(op->value) <= CallEffectKind::kReadState)
+      auto value = op->value.as<PrimExpr>();
+      TVM_FFI_ICHECK(value && SideEffect(value.value()) <= CallEffectKind::kReadState)
           << "Error: T.undef() used in Let expressions "
           << "must not have other side effects";
       var_bindings_with_undef_.insert(op->var.get());
@@ -107,7 +111,7 @@ class StoreUndefLocator : public StmtExprVisitor {
   }
 
   void VisitExpr_(const CallNode* op) final {
-    if (op->op.same_as(builtin::undef())) {
+    if (op->op.same_as(tirx::builtin::undef())) {
       has_undef_ = true;
     }
     StmtExprVisitor::VisitExpr_(op);
@@ -156,7 +160,7 @@ class StoreUndefRemover : public StmtExprMutator {
   const std::unordered_set<const VarNode*>& bind_vars_to_remove_;
 };
 
-// Check that no builtin::undef() remains in the IR.
+// Check that no tirx::builtin::undef() remains in the IR.
 class ContainsUndefChecker : public StmtExprVisitor {
  public:
   static bool Check(const Stmt& stmt) {
@@ -167,7 +171,7 @@ class ContainsUndefChecker : public StmtExprVisitor {
 
  private:
   void VisitExpr_(const CallNode* op) final {
-    if (op->op.same_as(builtin::undef())) {
+    if (op->op.same_as(tirx::builtin::undef())) {
       contains_undef = true;
     }
     StmtExprVisitor::VisitExpr_(op);
@@ -190,8 +194,8 @@ Pass ValidateAllUndefRemoved() {
   auto pass_func = [](PrimFunc f, IRModule m, tvm::transform::PassContext ctx) {
     bool contains_undef = ContainsUndefChecker::Check(f->body);
     TVM_FFI_ICHECK(!contains_undef)
-        << "Expected removal of BufferStore containing builtin::undef() "
-        << "to remove all instances of builtin::undef().  "
+        << "Expected removal of BufferStore containing tirx::builtin::undef() "
+        << "to remove all instances of tirx::builtin::undef().  "
         << "Instead, result was"
         << "\n"
         << f;

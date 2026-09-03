@@ -66,9 +66,10 @@
 #define TVM_ARITH_PATTERN_MATCH_H_
 
 #include <tvm/ffi/cast.h>
+#include <tvm/ir/prim/builtin.h>
+#include <tvm/ir/prim/expr.h>
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/builtin.h>
-#include <tvm/tirx/expr.h>
 
 #include <cmath>
 #include <tuple>
@@ -211,11 +212,13 @@ class PVar : public Pattern<PVar<T>> {
     }
   }
 
-  template <typename NodeRefType,
-            typename = typename std::enable_if<std::is_base_of<NodeRefType, T>::value>::type>
+  template <typename NodeRefType, typename = typename std::enable_if<
+                                      !std::is_same<NodeRefType, T>::value &&
+                                      std::is_base_of<ffi::ObjectRef, NodeRefType>::value &&
+                                      std::is_base_of<ffi::ObjectRef, T>::value>::type>
   bool Match_(const NodeRefType& value) const {
-    if (const auto* ptr = value.template as<typename T::ContainerType>()) {
-      return Match_(ffi::GetRef<T>(ptr));
+    if (auto typed_value = value.template as<T>()) {
+      return Match_(*typed_value);
     } else {
       return false;
     }
@@ -257,8 +260,8 @@ class PVarWithCheck : public arith::Pattern<PVarWithCheck<Derived, T>> {
   template <typename NodeRefType,
             typename = typename std::enable_if<std::is_base_of<NodeRefType, T>::value>::type>
   bool Match_(const NodeRefType& value) const {
-    if (const auto* ptr = value.template as<typename T::ContainerType>()) {
-      return Match_(ffi::GetRef<T>(ptr));
+    if (auto typed_value = value.template as<T>()) {
+      return Match_(*typed_value);
     } else {
       return false;
     }
@@ -282,7 +285,7 @@ class PVarWithDataType : public PVarWithCheck<PVarWithDataType<T, DType>, T> {
  public:
   explicit PVarWithDataType(const DType& dtype) : dtype_(dtype) {}
 
-  bool Match_(const T& value) const { return dtype_.Match_(value->dtype); }
+  bool Match_(const T& value) const { return dtype_.Match_(value.ty()->dtype); }
 
  protected:
   typename DType::Nested dtype_;
@@ -291,15 +294,15 @@ class PVarWithDataType : public PVarWithCheck<PVarWithDataType<T, DType>, T> {
 /*!
  * \brief Pattern variable container for data type with lanes.
  */
-class PVecDataType : public PVarWithCheck<PVecDataType, DataType> {
+class PVecDataType : public PVarWithCheck<PVecDataType, DLDataType> {
  public:
   /*! \brief construct vector dtype placeholder with element type check */
-  explicit PVecDataType(const DataType& elem_dtype) : elem_dtype_(elem_dtype) {}
+  explicit PVecDataType(DLDataType elem_dtype) : elem_dtype_(elem_dtype) {}
 
-  bool Match_(const DataType& dtype) const { return dtype.code() == elem_dtype_.code(); }
+  bool Match_(DLDataType dtype) const { return dtype.code == elem_dtype_.code; }
 
  protected:
-  DataType elem_dtype_;
+  DLDataType elem_dtype_;
 };
 
 /*!
@@ -370,14 +373,14 @@ class PConstWithTypeLike : public Pattern<PConstWithTypeLike<TA>> {
   void InitMatch_() const {}
 
   bool Match_(const ffi::ObjectRef& node) const {
-    if (const tirx::IntImmNode* ptr = node.as<tirx::IntImmNode>()) {
+    if (const IntImmNode* ptr = node.as<IntImmNode>()) {
       return ptr->value == value_;
     } else {
       return false;
     }
   }
 
-  PrimExpr Eval() const { return tirx::make_const(ref_.Eval().dtype(), value_); }
+  PrimExpr Eval() const { return tirx::MakeConst(ref_.Eval().ty(), value_); }
 
  private:
   typename TA::Nested ref_;
@@ -406,30 +409,30 @@ class PConstWithTypeLike : public Pattern<PConstWithTypeLike<TA>> {
 #define TVM_PATTERN_BINARY_OP(FuncName, NodeName) TVM_PATTERN_BINARY_OP_EX(FuncName, NodeName, )
 
 // raise ambiguity error for operator overload of / and %
-TVM_PATTERN_BINARY_OP_EX(operator/, tirx::Div, DivAmbiguityError(a));
-TVM_PATTERN_BINARY_OP_EX(operator%, tirx::Mod, DivAmbiguityError(a));
+TVM_PATTERN_BINARY_OP_EX(operator/, prim::Div, DivAmbiguityError(a));
+TVM_PATTERN_BINARY_OP_EX(operator%, prim::Mod, DivAmbiguityError(a));
 
 // arithmetic expressions
-TVM_PATTERN_BINARY_OP(operator+, tirx::Add);
-TVM_PATTERN_BINARY_OP(operator-, tirx::Sub);
-TVM_PATTERN_BINARY_OP(operator*, tirx::Mul);
-TVM_PATTERN_BINARY_OP(min, tirx::Min);
-TVM_PATTERN_BINARY_OP(max, tirx::Max);
-TVM_PATTERN_BINARY_OP(div, tirx::Div);
-TVM_PATTERN_BINARY_OP(truncdiv, tirx::Div);
-TVM_PATTERN_BINARY_OP(truncmod, tirx::Mod);
-TVM_PATTERN_BINARY_OP(floordiv, tirx::FloorDiv);
-TVM_PATTERN_BINARY_OP(floormod, tirx::FloorMod);
+TVM_PATTERN_BINARY_OP(operator+, prim::Add);
+TVM_PATTERN_BINARY_OP(operator-, prim::Sub);
+TVM_PATTERN_BINARY_OP(operator*, prim::Mul);
+TVM_PATTERN_BINARY_OP(min, prim::Min);
+TVM_PATTERN_BINARY_OP(max, prim::Max);
+TVM_PATTERN_BINARY_OP(div, prim::Div);
+TVM_PATTERN_BINARY_OP(truncdiv, prim::Div);
+TVM_PATTERN_BINARY_OP(truncmod, prim::Mod);
+TVM_PATTERN_BINARY_OP(floordiv, prim::FloorDiv);
+TVM_PATTERN_BINARY_OP(floormod, prim::FloorMod);
 
 // logical expressions
-TVM_PATTERN_BINARY_OP(operator>, tirx::GT);
-TVM_PATTERN_BINARY_OP(operator>=, tirx::GE);
-TVM_PATTERN_BINARY_OP(operator<, tirx::LT);
-TVM_PATTERN_BINARY_OP(operator<=, tirx::LE);
-TVM_PATTERN_BINARY_OP(operator==, tirx::EQ);
-TVM_PATTERN_BINARY_OP(operator!=, tirx::NE);
-TVM_PATTERN_BINARY_OP(operator&&, tirx::And);
-TVM_PATTERN_BINARY_OP(operator||, tirx::Or);
+TVM_PATTERN_BINARY_OP(operator>, prim::GT);
+TVM_PATTERN_BINARY_OP(operator>=, prim::GE);
+TVM_PATTERN_BINARY_OP(operator<, prim::LT);
+TVM_PATTERN_BINARY_OP(operator<=, prim::LE);
+TVM_PATTERN_BINARY_OP(operator==, prim::EQ);
+TVM_PATTERN_BINARY_OP(operator!=, prim::NE);
+TVM_PATTERN_BINARY_OP(operator&&, prim::And);
+TVM_PATTERN_BINARY_OP(operator||, prim::Or);
 
 /*!
  * \brief Pattern not expression.
@@ -443,7 +446,7 @@ class PNotExpr : public Pattern<PNotExpr<TA>> {
   void InitMatch_() const { value_.InitMatch_(); }
 
   bool Match_(const ffi::ObjectRef& node) const {
-    if (const tirx::NotNode* ptr = node.as<tirx::NotNode>()) {
+    if (const prim::NotNode* ptr = node.as<prim::NotNode>()) {
       if (!value_.Match_(ptr->a)) return false;
       return true;
     } else {
@@ -451,7 +454,7 @@ class PNotExpr : public Pattern<PNotExpr<TA>> {
     }
   }
 
-  PrimExpr Eval() const { return tirx::Not(value_.Eval()); }
+  PrimExpr Eval() const { return prim::Not(value_.Eval()); }
 
  private:
   typename TA::Nested value_;
@@ -482,7 +485,7 @@ class PSelectExpr : public Pattern<PSelectExpr<TCond, TA, TB>> {
   }
 
   bool Match_(const ffi::ObjectRef& node) const {
-    if (const tirx::SelectNode* ptr = node.as<tirx::SelectNode>()) {
+    if (const prim::SelectNode* ptr = node.as<prim::SelectNode>()) {
       if (!condition_.Match_(ptr->condition)) return false;
       if (!true_value_.Match_(ptr->true_value)) return false;
       if (!false_value_.Match_(ptr->false_value)) return false;
@@ -493,7 +496,7 @@ class PSelectExpr : public Pattern<PSelectExpr<TCond, TA, TB>> {
   }
 
   PrimExpr Eval() const {
-    return tirx::Select(condition_.Eval(), true_value_.Eval(), false_value_.Eval());
+    return prim::Select(condition_.Eval(), true_value_.Eval(), false_value_.Eval());
   }
 
  private:
@@ -539,8 +542,8 @@ class PCastExpr : public Pattern<PCastExpr<DType, TA>> {
   }
 
   bool Match_(const ffi::ObjectRef& node) const {
-    if (const tirx::CastNode* ptr = node.as<tirx::CastNode>()) {
-      if (!dtype_.Match_(ptr->dtype)) return false;
+    if (const prim::CastNode* ptr = node.as<prim::CastNode>()) {
+      if (!dtype_.Match_(ptr->ty.as_or_throw<PrimType>()->dtype)) return false;
       if (!value_.Match_(ptr->value)) return false;
       return true;
     } else {
@@ -548,7 +551,7 @@ class PCastExpr : public Pattern<PCastExpr<DType, TA>> {
     }
   }
 
-  PrimExpr Eval() const { return tirx::Cast(dtype_.Eval(), value_.Eval()); }
+  PrimExpr Eval() const { return prim::Cast(PrimType(dtype_.Eval()), value_.Eval()); }
 
  private:
   typename DType::Nested dtype_;
@@ -558,7 +561,7 @@ class PCastExpr : public Pattern<PCastExpr<DType, TA>> {
 /*!
  * \brief Construct a cast pattern.
  *
- * \param dtype The target data type, can be PVar<DataType> or PConst<DataType>.
+ * \param dtype The target data type, can be PVar<DLDataType> or PConst<DLDataType>.
  * \param value The input type.
  *
  * \return The result pattern.
@@ -590,7 +593,7 @@ class PRampExpr : public Pattern<PRampExpr<TBase, TStride, TLanes>> {
   }
 
   bool Match_(const ffi::ObjectRef& node) const {
-    if (const tirx::RampNode* ptr = node.as<tirx::RampNode>()) {
+    if (const prim::RampNode* ptr = node.as<prim::RampNode>()) {
       if (!base_.Match_(ptr->base)) return false;
       if (!stride_.Match_(ptr->stride)) return false;
       if (!lanes_.Match_(ptr->lanes)) return false;
@@ -600,7 +603,7 @@ class PRampExpr : public Pattern<PRampExpr<TBase, TStride, TLanes>> {
     }
   }
 
-  PrimExpr Eval() const { return tirx::Ramp(base_.Eval(), stride_.Eval(), lanes_.Eval()); }
+  PrimExpr Eval() const { return prim::Ramp(base_.Eval(), stride_.Eval(), lanes_.Eval()); }
 
  private:
   typename TBase::Nested base_;
@@ -652,7 +655,7 @@ class PBroadcastExpr : public Pattern<PBroadcastExpr<TA, TLanes>> {
   }
 
   bool Match_(const ffi::ObjectRef& node) const {
-    if (const tirx::BroadcastNode* ptr = node.as<tirx::BroadcastNode>()) {
+    if (const prim::BroadcastNode* ptr = node.as<prim::BroadcastNode>()) {
       if (!value_.Match_(ptr->value)) return false;
       if (!lanes_.Match_(ptr->lanes)) return false;
       return true;
@@ -661,7 +664,7 @@ class PBroadcastExpr : public Pattern<PBroadcastExpr<TA, TLanes>> {
     }
   }
 
-  PrimExpr Eval() const { return tirx::Broadcast(value_.Eval(), lanes_.Eval()); }
+  PrimExpr Eval() const { return prim::Broadcast(value_.Eval(), lanes_.Eval()); }
 
  private:
   typename TA::Nested value_;
@@ -716,10 +719,10 @@ struct PCallExprInitMatchFunctor {
 };
 
 struct PCallExprMatchFunctor {
-  const tirx::CallNode* call_;
+  const CallNode* call_;
   bool matched_{true};
 
-  explicit PCallExprMatchFunctor(const tirx::CallNode* call) : call_(call) {}
+  explicit PCallExprMatchFunctor(const CallNode* call) : call_(call) {}
 
   template <typename T>
   void operator()(size_t i, const T& pattern) {
@@ -755,7 +758,7 @@ class PCallExpr : public Pattern<PCallExpr<Op, TArgs...>> {
   }
 
   bool Match_(const ffi::ObjectRef& node) const {
-    if (const tirx::CallNode* ptr = node.as<tirx::CallNode>()) {
+    if (const CallNode* ptr = node.as<CallNode>()) {
       if (ptr->args.size() != sizeof...(TArgs)) return false;
       if (!ptr->op.same_as(Op::GetOp())) return false;
       detail::PCallExprMatchFunctor fmatch(ptr);
@@ -780,9 +783,9 @@ class PCallExpr : public Pattern<PCallExpr<Op, TArgs...>> {
 #define TVM_PATTERN_BINARY_INTRIN(FuncName, OpName, IntrinOpName)                         \
   struct OpName {                                                                         \
     static PrimExpr Eval(ffi::Array<PrimExpr> args) {                                     \
-      return tirx::Call(args[0].dtype(), GetOp(), args);                                  \
+      return Call(args[0].ty(), GetOp(), args).as_or_throw<PrimExpr>();                   \
     }                                                                                     \
-    static const Op& GetOp() { return tirx::builtin::IntrinOpName(); }                    \
+    static const Op& GetOp() { return prim::builtin::IntrinOpName(); }                    \
   };                                                                                      \
   template <typename TA, typename TB>                                                     \
   inline PCallExpr<OpName, TA, TB> FuncName(const Pattern<TA>& a, const Pattern<TB>& b) { \
@@ -796,16 +799,16 @@ TVM_PATTERN_BINARY_INTRIN(operator|, PBitwiseOrOp, bitwise_or);
 TVM_PATTERN_BINARY_INTRIN(operator^, PBitwiseXorOp, bitwise_xor);
 
 // unary intrinsics
-#define TVM_PATTERN_UNARY_INTRIN(FuncName, OpName, IntrinOpName)       \
-  struct OpName {                                                      \
-    static PrimExpr Eval(ffi::Array<PrimExpr> args) {                  \
-      return tirx::Call(args[0].dtype(), GetOp(), args);               \
-    }                                                                  \
-    static const Op& GetOp() { return tirx::builtin::IntrinOpName(); } \
-  };                                                                   \
-  template <typename TA>                                               \
-  inline PCallExpr<OpName, TA> FuncName(const Pattern<TA>& a) {        \
-    return PCallExpr<OpName, TA>(a.derived());                         \
+#define TVM_PATTERN_UNARY_INTRIN(FuncName, OpName, IntrinOpName)        \
+  struct OpName {                                                       \
+    static PrimExpr Eval(ffi::Array<PrimExpr> args) {                   \
+      return Call(args[0].ty(), GetOp(), args).as_or_throw<PrimExpr>(); \
+    }                                                                   \
+    static const Op& GetOp() { return prim::builtin::IntrinOpName(); }  \
+  };                                                                    \
+  template <typename TA>                                                \
+  inline PCallExpr<OpName, TA> FuncName(const Pattern<TA>& a) {         \
+    return PCallExpr<OpName, TA>(a.derived());                          \
   }
 
 TVM_PATTERN_UNARY_INTRIN(operator~, PBitwiseNotOp, bitwise_not);
@@ -813,9 +816,9 @@ TVM_PATTERN_UNARY_INTRIN(operator~, PBitwiseNotOp, bitwise_not);
 // if_then_else
 struct PIfThenElseOp {
   static PrimExpr Eval(ffi::Array<PrimExpr> args) {
-    return tirx::Call(args[1].dtype(), GetOp(), args);
+    return Call(args[1].ty(), GetOp(), args).as_or_throw<PrimExpr>();
   }
-  static const Op& GetOp() { return tirx::builtin::if_then_else(); }
+  static const Op& GetOp() { return prim::builtin::if_then_else(); }
 };
 
 /*!
@@ -841,8 +844,8 @@ inline PCallExpr<PIfThenElseOp, TCond, TA, TB> if_then_else(const Pattern<TCond>
 
 // vscale
 struct PVscaleOp {
-  static PrimExpr Eval() { return tirx::Call(DataType::Int(32), GetOp(), {}); }
-  static const Op& GetOp() { return tirx::builtin::vscale(); }
+  static PrimExpr Eval() { return Call(PrimType::Int(32), GetOp(), {}).as_or_throw<PrimExpr>(); }
+  static const Op& GetOp() { return prim::builtin::vscale(); }
 };
 
 template <typename... TPattern>

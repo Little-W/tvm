@@ -29,6 +29,7 @@
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/buffer.h>
+#include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt.h>
 
 #include <optional>
@@ -40,12 +41,13 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 
 std::variant<MemCpyDetails, std::string> IdentifyMemCpyImpl(const For& loop,
-                                                            arith::Analyzer* analyzer) {
+                                                            arith::AnalyzerObj* analyzer) {
   ffi::Map<Var, arith::IntSet> loop_intervals;
-  ffi::Map<Var, Range> loop_ranges;
+  ffi::Map<PrimVar, Range> loop_ranges;
   PrimExpr total_loop_iterations = 1;
 
   // Walk through the loop nest, stopping at the first loop whose body
@@ -70,8 +72,8 @@ std::variant<MemCpyDetails, std::string> IdentifyMemCpyImpl(const For& loop,
         .str();
   }
 
-  BufferLoad load;
-  if (auto opt = store->value.as<BufferLoad>()) {
+  TensorLoad load;
+  if (auto opt = store->value.as<TensorLoad>()) {
     load = opt.value();
   } else {
     return static_cast<const std::stringstream&>(
@@ -85,7 +87,8 @@ std::variant<MemCpyDetails, std::string> IdentifyMemCpyImpl(const For& loop,
   // non-flat physical indices are target-dependent, only handle cases
   // where the buffer will be flattened to a 1-d physical buffer.
   ffi::Array<PrimExpr> flattened_dst = store->buffer.OffsetOf(store->indices);
-  ffi::Array<PrimExpr> flattened_src = load->buffer.OffsetOf(load->indices);
+  ffi::Array<PrimExpr> flattened_src =
+      load->source.as_or_throw<tvm::tirx::BufferVar>().OffsetOf(load->indices);
 
   if (flattened_dst.size() != 1 || flattened_src.size() != 1) {
     return static_cast<const std::stringstream&>(
@@ -105,8 +108,9 @@ std::variant<MemCpyDetails, std::string> IdentifyMemCpyImpl(const For& loop,
   // for i in T.serial(16):
   //     B[i] = A[T.abs(i-8)]
 
-  auto src_iter_map = arith::DetectIterMap({src_index}, loop_ranges, Bool(true),
-                                           arith::IterMapLevel::Bijective, analyzer);
+  arith::Analyzer analyzer_ref = ffi::GetRef<arith::Analyzer>(analyzer);
+  auto src_iter_map = arith::DetectIterMap({src_index}, loop_ranges, IntImm::Bool(true),
+                                           arith::IterMapLevel::Bijective, analyzer_ref);
   if (src_iter_map->errors.size()) {
     return static_cast<const std::stringstream&>(std::stringstream()
                                                  << "arith::DetectIterMap(src) returned "
@@ -115,8 +119,8 @@ std::variant<MemCpyDetails, std::string> IdentifyMemCpyImpl(const For& loop,
                                                  << " for src_index = " << src_index)
         .str();
   }
-  auto dst_iter_map = arith::DetectIterMap({dst_index}, loop_ranges, Bool(true),
-                                           arith::IterMapLevel::Bijective, analyzer);
+  auto dst_iter_map = arith::DetectIterMap({dst_index}, loop_ranges, IntImm::Bool(true),
+                                           arith::IterMapLevel::Bijective, analyzer_ref);
   if (dst_iter_map->errors.size()) {
     return static_cast<const std::stringstream&>(std::stringstream()
                                                  << "arith::DetectIterMap(dst) returned "
@@ -269,14 +273,16 @@ std::variant<MemCpyDetails, std::string> IdentifyMemCpyImpl(const For& loop,
     }
   }
 
-  BufferRegion src_region(load->buffer, arith::DomainTouched(loop, load->buffer, true, true));
+  BufferRegion src_region(
+      load->source.as_or_throw<tvm::tirx::BufferVar>(),
+      arith::DomainTouched(loop, load->source.as_or_throw<tvm::tirx::BufferVar>(), true, true));
   BufferRegion dst_region(store->buffer, arith::DomainTouched(loop, store->buffer, true, true));
 
   return MemCpyDetails{src_region, dst_region};
 }
 
-std::optional<MemCpyDetails> IdentifyMemCpy(const For& loop, arith::Analyzer* analyzer) {
-  auto result = IdentifyMemCpyImpl(loop, analyzer);
+std::optional<MemCpyDetails> IdentifyMemCpy(const For& loop, const arith::Analyzer& analyzer) {
+  auto result = IdentifyMemCpyImpl(loop, analyzer.get());
   if (auto* ptr = std::get_if<MemCpyDetails>(&result)) {
     return *ptr;
   } else {
@@ -298,7 +304,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       using IRVisitorWithAnalyzer::VisitStmt_;
       void VisitStmt_(const ForNode* op) override {
         For loop = ffi::GetRef<For>(op);
-        auto result = IdentifyMemCpyImpl(loop, &(Visitor::analyzer_));
+        auto result = IdentifyMemCpyImpl(loop, Visitor::analyzer_.get());
         if (auto* ptr = std::get_if<MemCpyDetails>(&result)) {
           output->push_back(ffi::Array{ptr->source, ptr->dest});
         } else if (auto* ptr = std::get_if<std::string>(&result)) {

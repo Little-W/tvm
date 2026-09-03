@@ -23,6 +23,7 @@
 #include "./utils.h"
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 
 TVM_FFI_STATIC_INIT_BLOCK() { ScheduleStateNode::RegisterReflection(); }
@@ -45,15 +46,16 @@ ffi::Array<arith::IntSet> AnalyzeRegionUpperBound(const BufferRegion& region,   
                                                   const PrimExpr& predicate,           //
                                                   const StmtSRef& dom_low_inclusive,   //
                                                   const StmtSRef& dom_high_exclusive,  //
-                                                  arith::Analyzer* analyzer) {
+                                                  arith::AnalyzerObj* analyzer) {
   ffi::Map<Var, Range> var_dom = LoopDomainOfSRefTreePath(
       /*low_inclusive=*/dom_low_inclusive,
       /*high_exclusive=*/dom_high_exclusive,
       /*extra_relax_scope=*/runtime::StorageScope::Create(region->buffer.scope()));
+  arith::Analyzer analyzer_ref = ffi::GetRef<arith::Analyzer>(analyzer);
   return EstimateRegionUpperBound(
       /*region=*/region->region,
       /*var_dom=*/var_dom,
-      /*predicate=*/predicate, /*analyzer=*/analyzer);
+      /*predicate=*/predicate, /*analyzer=*/analyzer_ref);
 }
 
 /*!
@@ -70,15 +72,16 @@ ffi::Array<arith::IntSet> AnalyzeRegionLowerBound(const BufferRegion& region,   
                                                   const PrimExpr& predicate,           //
                                                   const StmtSRef& dom_low_inclusive,   //
                                                   const StmtSRef& dom_high_exclusive,  //
-                                                  arith::Analyzer* analyzer) {
+                                                  arith::AnalyzerObj* analyzer) {
   ffi::Map<Var, Range> var_dom = LoopDomainOfSRefTreePath(
       /*low_inclusive=*/dom_low_inclusive,
       /*high_exclusive=*/dom_high_exclusive,
       /*extra_relax_scope=*/runtime::StorageScope::Create(region->buffer.scope()));
+  arith::Analyzer analyzer_ref = ffi::GetRef<arith::Analyzer>(analyzer);
   if (ffi::Optional<ffi::Array<arith::IntSet>> result = EstimateRegionLowerBound(
           /*region=*/region->region,
           /*var_dom=*/var_dom,
-          /*predicate=*/predicate, /*analyzer=*/analyzer)) {
+          /*predicate=*/predicate, /*analyzer=*/analyzer_ref)) {
     return result.value();
   }
   return ffi::Array<arith::IntSet>(region->buffer->shape.size(), arith::IntSet::Nothing());
@@ -95,7 +98,7 @@ ffi::Array<arith::IntSet> AnalyzeRegionLowerBound(const BufferRegion& region,   
 bool ProducerCoversConsumer(const ffi::Array<PrimExpr>& buffer_shape,
                             const ffi::Array<arith::IntSet>& produced_region,
                             const ffi::Array<arith::IntSet>& consumed_region,
-                            arith::Analyzer* analyzer) {
+                            arith::AnalyzerObj* analyzer) {
   TVM_FFI_ICHECK_EQ(buffer_shape.size(), consumed_region.size());
   TVM_FFI_ICHECK_EQ(produced_region.size(), consumed_region.size());
   int ndim = produced_region.size();
@@ -191,7 +194,7 @@ class SBlockInfoCollector : private StmtVisitor {
       info.affine_binding =
           IsAffineBinding(/*realize=*/block2realize_.at(scope_root->stmt),
                           /*loop_var_ranges=*/LoopDomainOfSRefTreePath(srefs_.back()),
-                          /*analyzer=*/&analyzer_);
+                          /*analyzer=*/analyzer_.get());
     }
     // Set `region_cover` to true, will be updated on its scope block
     info.region_cover = true;
@@ -270,11 +273,12 @@ class SBlockInfoCollector : private StmtVisitor {
           continue;
         }
         // For each buffer, record the regions generated under this loop
-        std::unordered_map<const BufferNode*, std::vector<ffi::Array<arith::IntSet>>>
+        std::unordered_map<BufferVar, std::vector<ffi::Array<arith::IntSet>>, ffi::ObjectPtrHash,
+                           ffi::ObjectPtrEqual>
             touched_regions;
         // Step 2.3.1. Find all the regions read by the consumer that we care about
         for (const BufferRegion& region : block_reads_unbound.at(consumer_block_sref.get())) {
-          const BufferNode* buffer = region->buffer.get();
+          BufferVar buffer = region->buffer;
           touched_regions[buffer] = {};
         }
         // Step 2.3.2. Find all the regions written by each producer
@@ -282,7 +286,7 @@ class SBlockInfoCollector : private StmtVisitor {
           const SBlockRealize& producer_realize = block2realize_.at(producer_block_sref->stmt);
           StmtSRef parent_sref = ffi::GetRef<StmtSRef>(producer_block_sref->parent);
           for (const BufferRegion& region : block_writes_unbound.at(producer_block_sref)) {
-            const BufferNode* buffer = region->buffer.get();
+            BufferVar buffer = region->buffer;
             auto it = touched_regions.find(buffer);
             // Skip the regions that is not read by the consumer
             if (it != touched_regions.end()) {
@@ -296,7 +300,7 @@ class SBlockInfoCollector : private StmtVisitor {
                   /*predicate=*/producer_realize->predicate,
                   /*dom_low_inclusive=*/parent_sref,
                   /*dom_high_exclusive=*/lca,
-                  /*analyzer=*/&analyzer_));
+                  /*analyzer=*/analyzer_.get()));
             }
           }
         }
@@ -304,7 +308,7 @@ class SBlockInfoCollector : private StmtVisitor {
         {
           StmtSRef parent_sref = ffi::GetRef<StmtSRef>(consumer_block_sref->parent);
           for (const BufferRegion& region : block_reads_unbound.at(consumer_block_sref.get())) {
-            const BufferNode* buffer = region->buffer.get();
+            BufferVar buffer = region->buffer;
             const std::vector<ffi::Array<arith::IntSet>>& touched_region =
                 touched_regions.at(buffer);
             if (!touched_region.empty()) {
@@ -315,9 +319,9 @@ class SBlockInfoCollector : private StmtVisitor {
                   /*predicate=*/consumer_realize->predicate,
                   /*dom_low_inclusive=*/parent_sref,
                   /*dom_high_exclusive=*/lca,
-                  /*analyzer=*/&analyzer_);
+                  /*analyzer=*/analyzer_.get());
               if (!ProducerCoversConsumer(buffer->shape, produced_region, consumed_region,
-                                          &analyzer_)) {
+                                          analyzer_.get())) {
                 region_cover = false;
                 self_->block_info.at(consumer_block_sref).region_cover = region_cover;
                 break;
@@ -332,7 +336,7 @@ class SBlockInfoCollector : private StmtVisitor {
   }
 
   void VisitStmt_(const ForNode* loop) final {
-    analyzer_.Bind(loop->loop_var, Range::FromMinExtent(loop->min, loop->extent));
+    analyzer_->Bind(loop->loop_var, Range::FromMinExtent(loop->min, loop->extent));
     PushSRef(loop);
     VisitStmt(loop->body);
     PopSRef();
@@ -780,7 +784,7 @@ class ChildReplacer : private StmtMutator {
         }
       }
       // Move new_stmt to position i
-      if (new_stmt.defined()) {
+      if (new_stmt.has_value()) {
         ffi::ObjectPtr<SeqStmtNode> new_seq_stmt = CopyOnWrite(op);
         new_seq_stmt->seq.Set(i, new_stmt.value());
         return SeqStmt(std::move(new_seq_stmt));
@@ -958,7 +962,7 @@ void ScheduleStateNode::Replace(const tirx::StmtSRef& _src_sref, const Stmt& tgt
     IRModuleNode* new_mod = this->mod.CopyOnWrite();
     ffi::MapObj* new_map = new_mod->functions.CopyOnWrite();
     // Move out the PrimFunc where the sref belong while ensuring uniqueness
-    PrimFunc ref_new_func = Downcast<PrimFunc>(std::move(new_map->at(g_var)));
+    PrimFunc ref_new_func = std::move(new_map->at(g_var)).as_or_throw<PrimFunc>();
     TVM_FFI_ICHECK(ref_new_func.get() == g_func);
     PrimFuncNode* new_func = ref_new_func.CopyOnWrite();
     // If `g_func` was not unique, after the 3 lines above:
@@ -1013,11 +1017,11 @@ void ScheduleStateNode::UpdateScopeSBlockInfo(const Stmt& stmt) {
   SBlockInfoCollector::Collect(this, stmt);
 }
 
-TVM_DLL ffi::Array<Bool> GetCachedFlags(const ScheduleState& self, const StmtSRef& block_sref) {
+TVM_DLL ffi::Array<IntImm> GetCachedFlags(const ScheduleState& self, const StmtSRef& block_sref) {
   const SBlockInfo& info = self->GetSBlockInfo(block_sref);
-  return {Bool(info.affine_binding),  //
-          Bool(info.region_cover),    //
-          Bool(info.stage_pipeline)};
+  return {IntImm::Bool(info.affine_binding),  //
+          IntImm::Bool(info.region_cover),    //
+          IntImm::Bool(info.stage_pipeline)};
 }
 
 /**************** FFI ****************/

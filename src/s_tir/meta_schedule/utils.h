@@ -24,7 +24,8 @@
 #include <tvm/ffi/extra/json.h>
 #include <tvm/ffi/extra/serialization.h>
 #include <tvm/ffi/optional.h>
-#include <tvm/ir/cast.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/runtime/logging.h>
 #include <tvm/s_tir/meta_schedule/arg_info.h>
 #include <tvm/s_tir/meta_schedule/builder.h>
 #include <tvm/s_tir/meta_schedule/cost_model.h>
@@ -43,7 +44,6 @@
 #include <tvm/support/io.h>
 #include <tvm/support/serializer.h>
 #include <tvm/tirx/transform.h>
-#include <tvm/runtime/logging.h>
 
 #include <algorithm>
 #include <sstream>
@@ -70,6 +70,7 @@
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 namespace meta_schedule {
 
 /*!
@@ -416,7 +417,7 @@ struct ThreadedTraceApply {
  * \return The number of cores.
  */
 inline int GetTargetNumCores(const Target& target) {
-  int num_cores = target->GetAttr<Integer>("num-cores").value_or(-1).IntValue();
+  int num_cores = target->GetAttr<int64_t>("num-cores").value_or(-1);
   if (num_cores == -1) {
     static const auto f_cpu_count = tvm::ffi::Function::GetGlobal("s_tir.meta_schedule.cpu_count");
     TVM_FFI_CHECK(f_cpu_count.has_value(), ValueError)
@@ -464,7 +465,7 @@ inline ffi::Array<FloatImm> AsFloatArray(const ffi::ObjectRef& obj) {
   for (Any val : *arr) {
     auto float_value = [&]() -> FloatImm {
       if (auto opt_int_imm = val.try_cast<IntImm>()) {
-        return FloatImm(DataType::Float(32), (*opt_int_imm)->value);
+        return FloatImm(PrimType::Float(32), (*opt_int_imm)->value);
       } else if (auto opt_float_imm = val.try_cast<FloatImm>()) {
         return *std::move(opt_float_imm);
       } else {
@@ -484,10 +485,10 @@ inline ffi::Array<FloatImm> AsFloatArray(const ffi::ObjectRef& obj) {
  * \param obj The object to be converted
  * \return The array of integers
  */
-inline ffi::Array<Integer> AsIntArray(const ffi::ObjectRef& obj) {
+inline ffi::Array<int64_t> AsIntArray(const ffi::ObjectRef& obj) {
   const ffi::ArrayObj* arr = obj.as<ffi::ArrayObj>();
   TVM_FFI_CHECK(arr, TypeError) << "Expect an array, but gets: " << obj->GetTypeKey();
-  ffi::Array<Integer> results;
+  ffi::Array<int64_t> results;
   results.reserve(arr->size());
   for (Any val : *arr) {
     auto int_value = [&]() -> int64_t {
@@ -498,7 +499,7 @@ inline ffi::Array<Integer> AsIntArray(const ffi::ObjectRef& obj) {
         TVM_FFI_UNREACHABLE();
       }
     }();
-    results.push_back(Integer(int_value));
+    results.push_back(int_value);
   }
   return results;
 }
@@ -531,7 +532,7 @@ struct SortTuningRecordByMeanRunSecs {
  * \param dst The destination space generator.
  */
 inline void CloneRules(const SpaceGeneratorNode* src, SpaceGeneratorNode* dst) {
-  if (src->sch_rules.defined()) {
+  if (src->sch_rules.has_value()) {
     ffi::Array<ScheduleRule> original = src->sch_rules.value();
     ffi::Array<ScheduleRule> sch_rules;
     sch_rules.reserve(original.size());
@@ -540,7 +541,7 @@ inline void CloneRules(const SpaceGeneratorNode* src, SpaceGeneratorNode* dst) {
     }
     dst->sch_rules = std::move(sch_rules);
   }
-  if (src->postprocs.defined()) {
+  if (src->postprocs.has_value()) {
     ffi::Array<Postproc> original = src->postprocs.value();
     ffi::Array<Postproc> postprocs;
     postprocs.reserve(original.size());
@@ -549,7 +550,7 @@ inline void CloneRules(const SpaceGeneratorNode* src, SpaceGeneratorNode* dst) {
     }
     dst->postprocs = std::move(postprocs);
   }
-  if (src->mutator_probs.defined()) {
+  if (src->mutator_probs.has_value()) {
     ffi::Map<Mutator, FloatImm> original = src->mutator_probs.value();
     ffi::Map<Mutator, FloatImm> mutator_probs;
     for (const auto& kv : original) {
@@ -627,9 +628,9 @@ class SBlockCollector : public tirx::StmtVisitor {
       }
     };
 
-    if (sch_->func_working_on().defined()) {
+    if (sch_->func_working_on().has_value()) {
       GlobalVar gv = sch_->func_working_on().value();
-      tirx::PrimFunc func = Downcast<tirx::PrimFunc>(sch_->mod()->functions[gv]);
+      tirx::PrimFunc func = sch_->mod()->functions[gv].as_or_throw<tirx::PrimFunc>();
       f_collect(func, gv->name_hint);
     } else {
       for (const auto& [gv, base_func] : sch_->mod()->functions) {
@@ -655,9 +656,9 @@ class SBlockCollector : public tirx::StmtVisitor {
 
     // If filter function is provided, use it to selectively collect blocks.
     // Otherwise collect all blocks.
-    Bool collect_block = Bool(true);
+    bool collect_block = true;
     if (f_block_filter_ != nullptr) {
-      collect_block = f_block_filter_(ffi::GetRef<tirx::SBlock>(block)).cast<Bool>();
+      collect_block = f_block_filter_(ffi::GetRef<tirx::SBlock>(block)).cast<IntImm>()->value != 0;
     }
     if (collect_block) {
       blocks_to_collect_.push_back(block->name_hint);
